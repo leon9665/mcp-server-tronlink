@@ -1,7 +1,9 @@
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
+import { chromium, selectors, type Browser, type BrowserContext, type Page } from 'playwright';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
+import { randomBytes } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
   ISessionManager,
   SessionState,
@@ -26,6 +28,7 @@ import type {
 } from '@tronlink/tronlink-mcp-core';
 import {
   generateSessionId,
+  LIMITS,
   SCREENSHOT_DIR,
   TRONLINK_URLS,
 } from '@tronlink/tronlink-mcp-core';
@@ -33,6 +36,155 @@ import {
   resolveExtensionId,
   waitForExtensionReady,
 } from '@tronlink/tronlink-mcp-core';
+
+/** A node of the accessibility tree, in the shape Playwright's removed `page.accessibility.snapshot()` returned. */
+interface AccessibilityNode {
+  role: string;
+  name: string;
+  children?: AccessibilityNode[];
+}
+
+/** An element of an accessibility snapshot: its role, and the mark it was given in the page (see accessibilitySnapshot). */
+interface SnapshotElement { role: string; selector?: string; mark?: string }
+/** The elements of a page's last accessibility snapshot, in tree order, each with a selector for exactly that element. */
+const snapshotElements = new WeakMap<Page, SnapshotElement[]>();
+/** What an accessibility reference stands for: an element (its selector, and its mark) of one page. */
+interface RefTarget { selector: string; page?: Page; mark?: string }
+let snapshotCount = 0;
+
+/** How many snapshots' references stay usable (an element keeps as many marks). */
+const KEPT_SNAPSHOTS = 10;
+/**
+ * Set while a snapshot is taken for a caller: the references core gave (e1,
+ * e2, …), each with the one the caller gets, and the page the snapshot was
+ * taken of with its elements — the active page may be another by the time
+ * core hands over its references.
+ */
+const snapshotContext = new AsyncLocalStorage<{ renames: Map<string, string>; page?: Page; elements?: SnapshotElement[] }>();
+
+/**
+ * Take a snapshot (`take`) whose references are new ones: core numbers each
+ * snapshot's from e1, so that a later snapshot would turn a reference already
+ * handed out to another element. Returns what `take` returned, and core's
+ * reference → the one to show.
+ */
+export async function withFreshRefs<T>(take: () => Promise<T>): Promise<{ value: T; renames: Map<string, string> }> {
+  const renames = new Map<string, string>();
+  return { value: await snapshotContext.run({ renames }, take), renames };
+}
+
+/**
+ * The selector of an accessibility reference finds the element a snapshot
+ * gave a mark. The mark is on the element twice: as an attribute
+ * (data-tl-ax), which Playwright's own CSS looks up — also inside the page's
+ * components (open shadow trees) — and as a property (__tlAx), which a copy
+ * the page makes of the element (cloneNode: a duplicated row) does not get.
+ * The "tlref" part of the selector keeps the element only if it has the
+ * property: the reference stands for the element itself, wherever it is used
+ * (clicking, typing, waiting for it).
+ */
+const REF_ENGINE = 'tlref';
+const refSelector = (mark: string) => `css=[data-tl-ax~="${mark}"] >> ${REF_ENGINE}=${mark}`;
+let refEngineRegistered: Promise<void> | undefined;
+/** Registered once, before the browser is launched (Playwright wants it before a page exists). */
+function registerRefEngine(): Promise<void> {
+  refEngineRegistered ??= selectors.register(REF_ENGINE, () => ({
+    query(root: Element | Document, mark: string) {
+      return this.queryAll(root, mark)[0];
+    },
+    // A filter: the element asked about, if the mark is its own
+    queryAll(root: Element | Document, mark: string) {
+      return ((root as unknown as { __tlAx?: string[] }).__tlAx ?? []).includes(mark) ? [root] : [];
+    },
+  }));
+  return refEngineRegistered;
+}
+
+/**
+ * The page a tool call works on, from its start to its end: a call reads the
+ * page several times (the state, the test ids, the accessibility tree), and
+ * another call may make another page the active one meanwhile. A page this
+ * call itself switches to becomes its page.
+ */
+const callPage = new AsyncLocalStorage<{ page: Page | undefined; first?: Page }>();
+
+/** As deep as core keeps the tree (LIMITS.MAX_A11Y_DEPTH); deeper nodes get no reference. */
+const MAX_REFERENCED_DEPTH = LIMITS.MAX_A11Y_DEPTH;
+/** The address of the blank page the clipboard is read from: reserved, so it is no real site (the page is served by the browser itself). */
+const CLIPBOARD_READER_ORIGIN = 'https://clipboard.invalid';
+
+/**
+ * Chromium's accessibility tree for `page`, without ignored and purely
+ * structural nodes. Each element in it is marked in the page (data-tl-ax), so
+ * that a reference to it can find that very element again — core's own
+ * selectors (role and visible text) miss an <input>, and cannot tell two
+ * elements with the same name apart.
+ */
+async function accessibilitySnapshot(page: Page): Promise<AccessibilityNode | null> {
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const { nodes } = (await cdp.send('Accessibility.getFullAXTree')) as {
+      nodes: Array<{
+        nodeId: string; ignored?: boolean; role?: { value?: string }; name?: { value?: string };
+        childIds?: string[]; backendDOMNodeId?: number;
+      }>;
+    };
+    const byId = new Map(nodes.map((node) => [node.nodeId, node]));
+    const generation = ++snapshotCount;
+    const elements: SnapshotElement[] = [];
+    const marks: Array<Promise<unknown>> = [];
+    // A node that says nothing itself is replaced by its children
+    const build = (id: string, depth: number): AccessibilityNode[] => {
+      const node = byId.get(id);
+      if (!node) return [];
+      const role = node.role?.value ?? '';
+      if (role === 'InlineTextBox') return [];
+      const says = !(node.ignored || !role || role === 'none' || role === 'generic');
+      const named = ({ StaticText: 'text', image: 'img', RootWebArea: 'WebArea' } as Record<string, string>)[role] ?? role;
+      if (says && named !== 'text' && depth <= MAX_REFERENCED_DEPTH && node.backendDOMNodeId === undefined) {
+        elements.push({ role: named.toLowerCase() }); // keeps the order; core's own selector is used for it
+      } else if (says && named !== 'text' && depth <= MAX_REFERENCED_DEPTH) {
+        const mark = `${generation}-${elements.length}`;
+        // Added to the marks of earlier snapshots, which their references still use
+        elements.push({ role: named.toLowerCase(), selector: refSelector(mark), mark });
+        marks.push(
+          cdp.send('DOM.resolveNode', { backendNodeId: node.backendDOMNodeId })
+            .then(({ object }) => cdp.send('Runtime.callFunctionOn', {
+              objectId: object.objectId,
+              functionDeclaration: 'function (mark, kept) { if (!this.setAttribute) return; ' +
+                'const marks = (this.getAttribute("data-tl-ax") || "").split(" ").filter(Boolean); marks.push(mark); ' +
+                'this.setAttribute("data-tl-ax", marks.slice(-kept).join(" ")); ' +
+                'this.__tlAx = (this.__tlAx || []).concat(mark).slice(-kept); }',
+              arguments: [{ value: mark }, { value: KEPT_SNAPSHOTS }],
+            }))
+            .catch(() => {}), // not an element, or gone already: its reference will simply not be found
+        );
+      }
+      const children = (node.childIds ?? []).flatMap((child) => build(child, says ? depth + 1 : depth));
+      if (!says) return children;
+      return [{ role: named, name: node.name?.value ?? '', ...(children.length > 0 ? { children } : {}) }];
+    };
+    const tree = nodes.length > 0 ? build(nodes[0].nodeId, 0)[0] ?? null : null;
+    await Promise.all(marks);
+    snapshotElements.set(page, elements);
+    const context = snapshotContext.getStore();
+    if (context) Object.assign(context, { page, elements });
+    return tree;
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+}
+
+/**
+ * Core's tl_accessibility_snapshot and tl_describe_screen read
+ * `page.accessibility.snapshot()`, which current Playwright no longer has —
+ * they would report an empty page. Give the page that API back.
+ */
+function withAccessibility(page: Page): Page {
+  const target = page as Page & { accessibility?: { snapshot: () => Promise<AccessibilityNode | null> } };
+  if (!target.accessibility) target.accessibility = { snapshot: () => accessibilitySnapshot(page) };
+  return page;
+}
 
 export interface TronLinkSessionManagerConfig {
   extensionPath: string;
@@ -70,14 +222,36 @@ export class TronLinkSessionManager implements ISessionManager {
   private config: TronLinkSessionManagerConfig;
   private browser: Browser | undefined;
   private context: BrowserContext | undefined;
-  private activePage: Page | undefined;
+  /** The active page, as other calls see it once this one has ended. */
+  private currentPage: Page | undefined;
+
+  /** The active page — for a call under way, the one it started on or switched to (see callPage). */
+  private get activePage(): Page | undefined {
+    const own = callPage.getStore();
+    return own ? own.page : this.currentPage;
+  }
+
+  private set activePage(page: Page | undefined) {
+    this.currentPage = page;
+    const own = callPage.getStore();
+    if (own) own.page = page;
+  }
+
+  /** Run a tool call on the page that is active as it starts, whatever other calls switch to meanwhile. */
+  withCallPage<T>(run: () => Promise<T>): Promise<T> {
+    return callPage.run({ page: this.currentPage }, run);
+  }
   private sessionId: string | undefined;
   private extensionId: string | undefined;
   private sessionState: SessionState | undefined;
   private sessionMetadata: SessionMetadata | undefined;
-  private refMap: Map<string, string> = new Map();
+  private refMap: Map<string, RefTarget> = new Map();
+  /** References handed out so far, and those of each snapshot kept (oldest first). */
+  private refCount = 0;
+  private refSnapshots: string[][] = [];
   private mode: EnvironmentMode;
   private userDataDir: string | undefined;
+  private launching = false;
   /** Recent browser dialogs that were auto-handled (kept last 20). */
   private dialogHistory: DialogRecord[] = [];
 
@@ -108,10 +282,30 @@ export class TronLinkSessionManager implements ISessionManager {
     if (this.hasActiveSession()) {
       throw new Error('Session already running');
     }
+    if (this.launching) {
+      throw new Error('Session launch already in progress');
+    }
 
+    this.launching = true;
+    try {
+      return await this.launchOnce(input);
+    } catch (error) {
+      // A half-started session would leave the browser and its profile
+      // directory behind, out of reach of tl_cleanup — tear it down now.
+      await this.cleanup();
+      throw error;
+    } finally {
+      this.launching = false;
+    }
+  }
+
+  private async launchOnce(input: SessionLaunchInput): Promise<SessionLaunchResult> {
     const extensionPath =
       input.extensionPath || this.config.extensionPath;
 
+    if (!extensionPath) {
+      throw new Error('No TronLink extension build found. Set TRONLINK_EXTENSION_PATH to its build directory.');
+    }
     if (!fs.existsSync(extensionPath)) {
       throw new Error(`Extension path does not exist: ${extensionPath}`);
     }
@@ -148,6 +342,7 @@ export class TronLinkSessionManager implements ISessionManager {
       `--disable-extensions-except=${extensionPath}`,
       `--load-extension=${extensionPath}`,
       '--no-first-run',
+      '--lang=en-US',
       '--disable-default-apps',
       '--disable-popup-blocking',
       ...(this.config.browserArgs || []),
@@ -155,9 +350,16 @@ export class TronLinkSessionManager implements ISessionManager {
 
     this.userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tl-mcp-'));
 
+    await registerRefEngine();
     this.context = await chromium.launchPersistentContext(this.userDataDir, {
       headless,
+      // Playwright's default headless browser (the headless shell) cannot load
+      // extensions; the full Chromium, in its own headless mode, can
+      ...(headless ? { channel: 'chromium' } : {}),
       args: launchArgs,
+      // TronLink takes its language from the browser's: the flow recipes find
+      // buttons and fields by their English text
+      locale: 'en-US',
       slowMo: this.config.slowMo,
     });
 
@@ -165,8 +367,9 @@ export class TronLinkSessionManager implements ISessionManager {
     // to prevent them from blocking Playwright operations.
     this.installContextDialogHandler(this.context);
 
-    // Generate session ID
-    this.sessionId = generateSessionId();
+    // Core's ID is the second the session started: two sessions started in the
+    // same second (in one working directory) would share their recorded steps
+    this.sessionId = `${generateSessionId()}-${randomBytes(3).toString('hex')}`;
 
     // Resolve extension ID
     this.extensionId = await resolveExtensionId(this.context);
@@ -176,8 +379,13 @@ export class TronLinkSessionManager implements ISessionManager {
       this.context.pages()[0] || (await this.context.newPage());
     this.activePage = page;
 
-    // Wait for extension to be ready
-    await waitForExtensionReady(page, this.extensionId);
+    // Wait for extension to be ready. A page that never renders is a failed
+    // launch (launch() then closes the browser), not a session to work in.
+    if (!(await waitForExtensionReady(page, this.extensionId))) {
+      throw new Error(
+        `TronLink's page did not load (${extensionPath}). The browser was closed; check the extension build and try again.`,
+      );
+    }
 
     // Update session state
     this.sessionState = {
@@ -226,12 +434,16 @@ export class TronLinkSessionManager implements ISessionManager {
         } catch { /* best effort */ }
       }
 
-      // Close browser context (persistent context manages the browser)
-      if (this.context) {
-        await this.context.close();
-      } else if (this.browser) {
-        await this.browser.close();
-      }
+      // Close browser context (persistent context manages the browser). A
+      // browser that is already gone — closed by hand, or crashed — must not
+      // keep the session from being reset, or tl_launch would be refused for good
+      try {
+        if (this.context) {
+          await this.context.close();
+        } else if (this.browser) {
+          await this.browser.close();
+        }
+      } catch { /* best effort */ }
 
       // Clean up temp user data directory
       if (this.userDataDir) {
@@ -247,8 +459,9 @@ export class TronLinkSessionManager implements ISessionManager {
       this.sessionId = undefined;
       this.extensionId = undefined;
       this.sessionState = undefined;
+      this.sessionMetadata = undefined;
       this.userDataDir = undefined;
-      this.refMap.clear();
+      this.clearRefMap();
       this.dialogHistory = [];
 
       return true;
@@ -260,10 +473,53 @@ export class TronLinkSessionManager implements ISessionManager {
   // ── Page management ────────────────────────────────
 
   getPage(): Page {
+    const own = callPage.getStore();
     if (!this.activePage) {
       throw new Error('No active page. Call tl_launch first.');
     }
-    return this.activePage;
+    // TronLink's confirmation popup closes itself once it is answered: carry
+    // on in the wallet's page, or in whatever is still open
+    if (this.activePage.isClosed()) {
+      const open = (this.context?.pages() ?? []).filter((p) => !p.isClosed());
+      const fallback = open.find((p) => this.classifyPageRole(p) === 'extension') ?? open[0];
+      if (!fallback) {
+        throw new Error('The browser has no open page left. Call tl_cleanup, then tl_launch.');
+      }
+      // For this call; for the calls that follow too, unless another call has
+      // made another page the active one meanwhile
+      if (own) own.page = fallback;
+      if (!own || !this.currentPage || this.currentPage.isClosed()) this.currentPage = fallback;
+    }
+    if (own) own.first ??= this.activePage;
+    return withAccessibility(this.activePage);
+  }
+
+  /**
+   * The page the call under way first worked on. If it has closed since (a
+   * popup that closed itself), the call went on in another page: what it
+   * read is of two pages, or of a page that was going.
+   */
+  firstPageOfCall(): Page | undefined {
+    return callPage.getStore()?.first;
+  }
+
+  /**
+   * Make one of the wallet's own pages the active page: the one already open,
+   * or a new one. Wallet screens (home, send, …) are routes of that page —
+   * opened in a dApp's tab, the route would only change that site's address.
+   */
+  async focusWalletPage(): Promise<Page> {
+    // popup.html: TronLink's other pages (multi_sign.html, for voting and
+    // multisig) have routes of their own, where "#/transfer/step1" is no screen
+    const isWalletPage = (p: Page) => !p.isClosed() && p.url().startsWith(this.getExtensionBaseUrl());
+    const current = this.getPage();
+    if (isWalletPage(current)) return current;
+    const existing = this.getContext().pages().find(isWalletPage);
+    const page = existing ?? (await this.getContext().newPage());
+    if (!existing) await page.goto(`${this.getExtensionBaseUrl()}${TRONLINK_URLS.POPUP_HOME}`);
+    this.activePage = page;
+    await page.bringToFront();
+    return page;
   }
 
   setActivePage(page: Page): void {
@@ -286,14 +542,8 @@ export class TronLinkSessionManager implements ISessionManager {
 
     if (!extensionId) return 'other';
 
-    if (url.includes(`chrome-extension://${extensionId}`)) {
-      if (
-        url.includes('secondary_popup') ||
-        url.includes('notification')
-      ) {
-        return 'notification';
-      }
-      return 'extension';
+    if (url.startsWith(`chrome-extension://${extensionId}/`)) {
+      return this.isNotificationUrl(url, extensionId) ? 'notification' : 'extension';
     }
 
     if (
@@ -305,6 +555,19 @@ export class TronLinkSessionManager implements ISessionManager {
     }
 
     return 'other';
+  }
+
+  /**
+   * Whether `url` is TronLink's approval popup. Only the extension's own pages
+   * count: a web page with "notification" in its URL must never be taken for
+   * the wallet and have its buttons clicked as if it were.
+   */
+  private isNotificationUrl(url: string, extensionId = this.extensionId): boolean {
+    if (!extensionId) return false;
+    const prefix = `chrome-extension://${extensionId}/`;
+    if (!url.startsWith(prefix)) return false;
+    const rest = url.slice(prefix.length);
+    return rest.includes('secondary_popup') || rest.includes('notification');
   }
 
   getContext(): BrowserContext {
@@ -319,6 +582,12 @@ export class TronLinkSessionManager implements ISessionManager {
   async getExtensionState(): Promise<StateSnapshot> {
     const page = this.getPage();
     const url = page.url();
+    const capability = this.config.capabilities?.stateSnapshot;
+    if (capability) return capability.getState(page);
+    // A web page's text is not the wallet's state
+    if (this.classifyPageRole(page) === 'dapp' || this.classifyPageRole(page) === 'other') {
+      return { currentScreen: 'unknown', currentUrl: url, isUnlocked: false };
+    }
 
     // Try to extract state from the page
     const stateSnapshot: StateSnapshot = {
@@ -386,41 +655,111 @@ export class TronLinkSessionManager implements ISessionManager {
 
   // ── Accessibility references ───────────────────────
 
+  /**
+   * Core assigns references (e1, e2, …) in tree order to the elements whose
+   * role it lists, with a selector made of role and visible text. Point each
+   * reference at the element itself instead, as marked by the snapshot, in
+   * the page the snapshot was taken of.
+   */
   setRefMap(map: Map<string, string>): void {
-    this.refMap = map;
+    const context = snapshotContext.getStore();
+    const page = context?.page ?? this.activePage;
+    const elements = context?.elements ?? ((page && snapshotElements.get(page)) || []);
+    const precise = new Map<string, RefTarget>();
+    let next = 0;
+    for (const [ref, selector] of map) {
+      const role = /^\[role="([^"]+)"\]/.exec(selector)?.[1];
+      // Elements whose role core gives no reference are passed over
+      while (next < elements.length && elements[next].role !== role) next++;
+      const element = next < elements.length ? elements[next++] : undefined;
+      precise.set(ref, element?.selector ? { selector: element.selector, page, mark: element.mark } : { selector, page });
+    }
+    if (!context) {
+      this.refMap = precise;
+      return;
+    }
+    // New references for this snapshot's elements: the earlier ones keep
+    // pointing at the elements they were given for (gone, they are not found)
+    const names: string[] = [];
+    for (const [ref, target] of precise) {
+      const name = `e${++this.refCount}`;
+      context.renames.set(ref, name);
+      this.refMap.set(name, target);
+      names.push(name);
+    }
+    this.refSnapshots.push(names);
+    for (const old of this.refSnapshots.splice(0, Math.max(0, this.refSnapshots.length - KEPT_SNAPSHOTS))) {
+      for (const name of old) this.refMap.delete(name);
+    }
   }
 
   getRefMap(): Map<string, string> {
-    return this.refMap;
+    return new Map([...this.refMap].map(([ref, target]) => [ref, target.selector]));
   }
 
   clearRefMap(): void {
     this.refMap.clear();
+    this.refSnapshots = [];
   }
 
+  /** The selector of a reference's element — in the page it was given for: not known in another. */
   resolveA11yRef(ref: string): string | undefined {
-    return this.refMap.get(ref);
+    return this.a11yRefProblem(ref) === undefined ? this.refMap.get(ref)?.selector : undefined;
+  }
+
+  /** Why a reference cannot be used now, if it cannot: not known (any more), or given for another page than the active one. */
+  a11yRefProblem(ref: string): string | undefined {
+    const target = this.refMap.get(ref);
+    if (!target) return `cannot resolve accessibility ref "${ref}". Run tl_accessibility_snapshot first.`;
+    let active: Page | undefined;
+    try {
+      active = this.getPage();
+    } catch {
+      active = undefined;
+    }
+    if (target.page && target.page !== active) {
+      return `accessibility ref "${ref}" was given for another window than the active one` +
+        `${target.page.isClosed() ? ' (closed since)' : ` (${target.page.url()})`}: nothing was done. Switch to that window, or take a snapshot of this one.`;
+    }
+    return undefined;
   }
 
   // ── Navigation ─────────────────────────────────────
 
   async navigateToHome(): Promise<void> {
-    const page = this.getPage();
+    const page = await this.focusWalletPage();
     const baseUrl = this.getExtensionBaseUrl();
     await page.goto(`${baseUrl}${TRONLINK_URLS.POPUP_HOME}`);
     await page.waitForLoadState('domcontentloaded');
   }
 
   async navigateToSettings(): Promise<void> {
-    const page = this.getPage();
+    const page = await this.focusWalletPage();
     const baseUrl = this.getExtensionBaseUrl();
     await page.goto(`${baseUrl}${TRONLINK_URLS.POPUP_SETTINGS}`);
     await page.waitForLoadState('domcontentloaded');
   }
 
   async navigateToUrl(url: string): Promise<Page> {
+    // Only web pages and this extension's own pages may be opened. Other
+    // schemes (file:, chrome:, data:, javascript:, other extensions) would let
+    // a caller read local files or browser internals through the page tools.
+    const extensionPrefix = this.extensionId ? `chrome-extension://${this.extensionId}/` : undefined;
+    const isExtensionUrl = !!extensionPrefix && url.startsWith(extensionPrefix);
+    if (!isExtensionUrl) {
+      let protocol: string | undefined;
+      try {
+        protocol = new URL(url).protocol;
+      } catch {
+        // not a valid absolute URL
+      }
+      if (protocol !== 'http:' && protocol !== 'https:') {
+        throw new Error(`Navigation blocked: only http(s) URLs and TronLink extension pages are allowed (got "${url}")`);
+      }
+    }
+
     // For extension URLs, reuse the current page to avoid page accumulation
-    if (this.extensionId && url.includes(`chrome-extension://${this.extensionId}`)) {
+    if (isExtensionUrl) {
       const page = this.getPage();
       await page.goto(url);
       await page.waitForLoadState('domcontentloaded');
@@ -449,10 +788,7 @@ export class TronLinkSessionManager implements ISessionManager {
     // Look for existing notification page
     const pages = this.context!.pages();
     for (const p of pages) {
-      if (
-        p.url().includes('secondary_popup') ||
-        p.url().includes('notification')
-      ) {
+      if (this.isNotificationUrl(p.url())) {
         this.activePage = p;
         await p.bringToFront();
         return p;
@@ -467,55 +803,28 @@ export class TronLinkSessionManager implements ISessionManager {
     return page;
   }
 
+  /** Wait for the notification popup, and make it the active page. */
   async waitForNotificationPage(timeoutMs: number): Promise<Page> {
-    const startTime = Date.now();
+    const popup = await this.findNotificationPage(timeoutMs);
+    this.activePage = popup;
+    await popup.bringToFront();
+    return popup;
+  }
 
-    while (Date.now() - startTime < timeoutMs) {
-      const pages = this.context!.pages();
-      for (const p of pages) {
-        const url = p.url();
-        if (
-          url.includes('secondary_popup') ||
-          url.includes('notification')
-        ) {
-          this.activePage = p;
-          await p.bringToFront();
-          return p;
-        }
-      }
-
-      // Listen for new pages
-      try {
-        const remaining = timeoutMs - (Date.now() - startTime);
-        if (remaining <= 0) break;
-
-        const newPage = await Promise.race([
-          this.context!.waitForEvent('page', {
-            timeout: Math.min(remaining, 2000),
-          }),
-          new Promise<null>((resolve) =>
-            setTimeout(() => resolve(null), Math.min(remaining, 2000)),
-          ),
-        ]);
-
-        if (newPage && typeof newPage !== 'number' && 'url' in newPage) {
-          const url = (newPage as Page).url();
-          if (
-            url.includes('secondary_popup') ||
-            url.includes('notification')
-          ) {
-            this.activePage = newPage as Page;
-            return newPage as Page;
-          }
-        }
-      } catch {
-        // Timeout on waitForEvent, retry
-      }
+  /**
+   * Wait for the notification popup, without switching to it. Gives up once
+   * `timeoutMs` is over, or once `cancelled` says the caller no longer waits.
+   */
+  async findNotificationPage(timeoutMs: number, cancelled: () => boolean = () => false): Promise<Page> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const popup = this.context!.pages().find((p) => !p.isClosed() && this.isNotificationUrl(p.url()));
+      if (popup) return popup;
+      if (cancelled()) throw new Error('the wait was cancelled by the client');
+      const left = deadline - Date.now();
+      if (left <= 0) throw new Error(`Notification page did not appear within ${timeoutMs}ms`);
+      await new Promise((resolve) => setTimeout(resolve, Math.min(left, 100)));
     }
-
-    throw new Error(
-      `Notification page did not appear within ${timeoutMs}ms`,
-    );
   }
 
   // ── Screenshots ────────────────────────────────────
@@ -525,16 +834,18 @@ export class TronLinkSessionManager implements ISessionManager {
   ): Promise<ScreenshotResult> {
     const page = this.getTargetPage(options.target || 'active');
 
+    // A screenshot shows whatever the wallet shows — a backup phrase included.
+    // Like the recorded steps, it is kept readable by this user only.
     const screenshotDir = path.resolve(SCREENSHOT_DIR);
-    fs.mkdirSync(screenshotDir, { recursive: true });
+    fs.mkdirSync(screenshotDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(screenshotDir, 0o700);
 
-    const filename = `tl-${Date.now()}.png`;
+    // Two screenshots taken in the same millisecond must not share a file
+    const filename = `tl-${Date.now()}-${randomBytes(3).toString('hex')}.png`;
     const filePath = path.join(screenshotDir, filename);
 
-    const buffer = await page.screenshot({
-      path: filePath,
-      fullPage: options.fullPage,
-    });
+    const buffer = await page.screenshot({ fullPage: options.fullPage });
+    fs.writeFileSync(filePath, buffer, { mode: 0o600 });
 
     const base64 = buffer.toString('base64');
 
@@ -632,18 +943,6 @@ export class TronLinkSessionManager implements ISessionManager {
     };
   }
 
-  // ── Dialog history ─────────────────────────────────
-
-  /** Get recent auto-handled dialog records. */
-  getDialogHistory(): DialogRecord[] {
-    return [...this.dialogHistory];
-  }
-
-  /** Get and clear the last dialog record. */
-  popLastDialog(): DialogRecord | undefined {
-    return this.dialogHistory.pop();
-  }
-
   // ── Private helpers ────────────────────────────────
 
   /**
@@ -707,7 +1006,52 @@ export class TronLinkSessionManager implements ISessionManager {
     });
   }
 
-  private getExtensionBaseUrl(): string {
+  /**
+   * Run `use` with the active page allowed to use the clipboard, which the
+   * browser otherwise refuses to read from. Only for the call, and for a web
+   * page only for its own site: the clipboard is the user's own, and a web
+   * page left with the permission could read it at any time.
+   */
+  /**
+   * Let the active page write to the clipboard while `use` runs. TronLink's
+   * pages need nothing (its manifest allows it); a web page is allowed only
+   * for its own site, only for writing.
+   */
+  async withClipboardWrite<T>(use: () => Promise<T>): Promise<T> {
+    const context = this.context;
+    const url = this.getPage().url();
+    if (!context || !/^https?:/.test(url)) return use();
+    await context.grantPermissions(['clipboard-write'], { origin: new URL(url).origin });
+    try {
+      return await use();
+    } finally {
+      await context.clearPermissions().catch(() => {});
+    }
+  }
+
+  /**
+   * Read the clipboard from a blank page at an address of the server's own,
+   * the only one allowed to: granting it to a TronLink page would allow every
+   * page of the browser (Chromium takes no extension as a site to grant to).
+   */
+  async readClipboard(): Promise<string> {
+    const context = this.getContext();
+    const active = this.getPage();
+    const reader = await context.newPage();
+    try {
+      await reader.route(`${CLIPBOARD_READER_ORIGIN}/**`, (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>clipboard</title>' }));
+      await reader.goto(`${CLIPBOARD_READER_ORIGIN}/`);
+      await context.grantPermissions(['clipboard-read'], { origin: CLIPBOARD_READER_ORIGIN });
+      await reader.bringToFront(); // reading needs the page in front
+      return await reader.evaluate(() => navigator.clipboard.readText());
+    } finally {
+      await context.clearPermissions().catch(() => {});
+      await reader.close().catch(() => {});
+      if (!active.isClosed()) await active.bringToFront().catch(() => {});
+    }
+  }
+
+  getExtensionBaseUrl(): string {
     return `chrome-extension://${this.extensionId}/popup/popup.html`;
   }
 
@@ -716,16 +1060,21 @@ export class TronLinkSessionManager implements ISessionManager {
       return this.getPage();
     }
 
-    const pages = this.getTrackedPages();
-    const match = pages.find((p) => p.role === target);
-    return match ? match.page : this.getPage();
+    // Not the active page instead: the caller would take it for the page it asked for
+    const match = this.getTrackedPages().find((p) => p.role === target && !p.page.isClosed());
+    if (!match) throw new Error(`No ${target} page is open; use target "active" for the current page.`);
+    return match.page;
   }
 
   private detectScreenFromUrl(url: string): string {
     if (!url) return 'unknown';
+    // Screens are TronLink's own pages; a web page's URL can contain any of these
+    if (this.extensionId && !url.startsWith(`chrome-extension://${this.extensionId}/`)) return 'unknown';
     if (url.includes('#/home')) return 'home';
     if (url.includes('#/guide')) return 'guide';
     if (url.includes('#/login')) return 'login';
+    // Before settings: node management is one of its pages
+    if (url.includes('/node_management')) return 'node_management';
     if (url.includes('#/settings')) return 'settings';
     if (url.includes('#/transfer')) return 'send';
     if (url.includes('#/receive')) return 'receive';
@@ -733,7 +1082,6 @@ export class TronLinkSessionManager implements ISessionManager {
     if (url.includes('#/broadcast')) return 'broadcast';
     if (url.includes('#/assets_management')) return 'assets';
     if (url.includes('#/address_book')) return 'address_book';
-    if (url.includes('#/node_management')) return 'node_management';
     if (url.includes('#/dapp_list')) return 'dapp_list';
     if (url.includes('#/create_wallet')) return 'create_wallet';
     if (url.includes('#/import_wallet')) return 'import_wallet';

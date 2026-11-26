@@ -1,4 +1,5 @@
 import type { FlowRecipe } from '@tronlink/tronlink-mcp-core';
+import { NUMBER_PARAM, OPTIONAL_PARAM } from './params.js';
 
 export const chainCheckBalanceFlow: FlowRecipe = {
   id: 'chain_check_balance',
@@ -7,12 +8,12 @@ export const chainCheckBalanceFlow: FlowRecipe = {
     'Query TRX balance, bandwidth, energy, and account activation status directly via TronGrid API.',
   context: 'both',
   preconditions: [
-    'On-chain capability configured (agent-wallet + TL_TRONGRID_URL)',
+    'On-chain capability configured (TL_TRONGRID_URL) and TronLink wallet connected',
   ],
   params: [
     {
       name: 'address',
-      description: 'TRON address to query (omit for configured wallet)',
+      description: `TRON address to query (omit for configured wallet)${OPTIONAL_PARAM}`,
       required: false,
       example: 'TVGcWWdJn9EnJP1LHCJDQaVCEcGsapKrVF',
     },
@@ -31,7 +32,7 @@ export const chainTransferTrxFlow: FlowRecipe = {
   id: 'chain_transfer_trx',
   name: 'Transfer TRX (On-chain)',
   description:
-    'Send TRX to an address directly via the configured private key. Pre-checks TRX balance before sending.',
+    'Send TRX to an address directly, signed by the connected TronLink wallet. Pre-checks TRX balance before sending.',
   context: 'both',
   preconditions: [
     'On-chain capability configured',
@@ -42,7 +43,7 @@ export const chainTransferTrxFlow: FlowRecipe = {
       name: 'to',
       description: 'Recipient TRON address',
       required: true,
-      example: 'TRfkpf6M4qFkeqANrgaC6TdGD6Ry4cveiy',
+      example: 'TKvSbBGaHUy8npTTSr2R9GQLLXEeGZ5y54',
     },
     {
       name: 'amount',
@@ -70,7 +71,8 @@ export const chainTransferTrc20Flow: FlowRecipe = {
   id: 'chain_transfer_trc20',
   name: 'Transfer TRC20 Token (On-chain)',
   description:
-    'Send TRC20 tokens to an address. Pre-checks token balance before sending.',
+    'Send TRC20 tokens to an address. Looks at the TRX balance (for the fee) first; the send itself is refused ' +
+    'before signing if the token balance is short.',
   context: 'both',
   preconditions: [
     'On-chain capability configured',
@@ -82,7 +84,7 @@ export const chainTransferTrc20Flow: FlowRecipe = {
       name: 'to',
       description: 'Recipient TRON address',
       required: true,
-      example: 'TRfkpf6M4qFkeqANrgaC6TdGD6Ry4cveiy',
+      example: 'TKvSbBGaHUy8npTTSr2R9GQLLXEeGZ5y54',
     },
     {
       name: 'amount',
@@ -98,11 +100,6 @@ export const chainTransferTrc20Flow: FlowRecipe = {
     },
   ],
   steps: [
-    {
-      tool: 'chain_get_tokens',
-      input: {},
-      description: 'Pre-check: verify TRC20 token balance',
-    },
     {
       tool: 'chain_get_account',
       input: {},
@@ -135,13 +132,13 @@ export const chainStakeFlow: FlowRecipe = {
   params: [
     {
       name: 'amount_trx',
-      description: 'Amount of TRX to freeze',
+      description: `Amount of TRX to freeze${NUMBER_PARAM}`,
       required: true,
       example: '10',
     },
     {
       name: 'resource',
-      description: 'Resource type: BANDWIDTH or ENERGY',
+      description: `Resource type: BANDWIDTH or ENERGY${OPTIONAL_PARAM}`,
       required: false,
       example: 'BANDWIDTH',
     },
@@ -174,13 +171,13 @@ export const chainUnstakeFlow: FlowRecipe = {
   params: [
     {
       name: 'amount_trx',
-      description: 'Amount of TRX to unfreeze',
+      description: `Amount of TRX to unfreeze${NUMBER_PARAM}`,
       required: true,
       example: '10',
     },
     {
       name: 'resource',
-      description: 'Resource type: BANDWIDTH or ENERGY',
+      description: `Resource type: BANDWIDTH or ENERGY${OPTIONAL_PARAM}`,
       required: false,
       example: 'BANDWIDTH',
     },
@@ -189,7 +186,7 @@ export const chainUnstakeFlow: FlowRecipe = {
     {
       tool: 'chain_get_staking',
       input: {},
-      description: 'Pre-check: verify frozen TRX is sufficient for unstaking',
+      description: 'Pre-check: frozen_bandwidth_sun / frozen_energy_sun (staked, not delegated) must cover the amount: what is delegated cannot be unstaked',
     },
     {
       tool: 'chain_stake',
@@ -212,7 +209,7 @@ export const chainGetStakingFlow: FlowRecipe = {
   params: [
     {
       name: 'address',
-      description: 'TRON address (omit for configured wallet)',
+      description: `TRON address (omit for configured wallet)${OPTIONAL_PARAM}`,
       required: false,
       example: 'TVGcWWdJn9EnJP1LHCJDQaVCEcGsapKrVF',
     },
@@ -242,17 +239,17 @@ export const chainDelegateResourceFlow: FlowRecipe = {
       name: 'receiver',
       description: 'Receiver address for delegation',
       required: true,
-      example: 'TRfkpf6M4qFkeqANrgaC6TdGD6Ry4cveiy',
+      example: 'TKvSbBGaHUy8npTTSr2R9GQLLXEeGZ5y54',
     },
     {
       name: 'amount_trx',
-      description: 'Amount of TRX resource to delegate',
+      description: `Amount of TRX resource to delegate${NUMBER_PARAM}`,
       required: true,
       example: '5',
     },
     {
       name: 'resource',
-      description: 'Resource type: BANDWIDTH or ENERGY',
+      description: `Resource type: BANDWIDTH or ENERGY${OPTIONAL_PARAM}`,
       required: false,
       example: 'BANDWIDTH',
     },
@@ -261,7 +258,7 @@ export const chainDelegateResourceFlow: FlowRecipe = {
     {
       tool: 'chain_get_staking',
       input: {},
-      description: 'Pre-check: verify frozen resources available for delegation',
+      description: 'Pre-check: frozen_bandwidth_sun / frozen_energy_sun (staked, not delegated) must cover the amount: what is delegated already cannot be delegated again',
     },
     {
       tool: 'chain_resource',
@@ -292,17 +289,17 @@ export const chainUndelegateResourceFlow: FlowRecipe = {
       name: 'receiver',
       description: 'Address to undelegate from',
       required: true,
-      example: 'TRfkpf6M4qFkeqANrgaC6TdGD6Ry4cveiy',
+      example: 'TKvSbBGaHUy8npTTSr2R9GQLLXEeGZ5y54',
     },
     {
       name: 'amount_trx',
-      description: 'Amount of TRX resource to reclaim',
+      description: `Amount of TRX resource to reclaim${NUMBER_PARAM}`,
       required: true,
       example: '5',
     },
     {
       name: 'resource',
-      description: 'Resource type: BANDWIDTH or ENERGY',
+      description: `Resource type: BANDWIDTH or ENERGY${OPTIONAL_PARAM}`,
       required: false,
       example: 'BANDWIDTH',
     },
@@ -331,7 +328,8 @@ export const chainSetupMultisigFlow: FlowRecipe = {
   id: 'chain_setup_multisig',
   name: 'Setup Multisig (On-chain)',
   description:
-    'Configure multisig permissions on the account. Pre-checks TRX balance (100 TRX fee) and current permissions.',
+    'Configure multisig permissions on the account. Pre-checks TRX balance (100 TRX fee) and current permissions. ' +
+    'Replaces the existing permissions: owner becomes this account alone, and the new active permission replaces all others.',
   context: 'both',
   preconditions: [
     'On-chain capability configured',
@@ -342,11 +340,11 @@ export const chainSetupMultisigFlow: FlowRecipe = {
       name: 'cosigner_address',
       description: 'Co-signer TRON address',
       required: true,
-      example: 'TRfkpf6M4qFkeqANrgaC6TdGD6Ry4cveiy',
+      example: 'TKvSbBGaHUy8npTTSr2R9GQLLXEeGZ5y54',
     },
     {
       name: 'threshold',
-      description: 'Signature weight threshold (e.g. 2 for 2-of-2)',
+      description: `Signature weight threshold (e.g. 2 for 2-of-2)${NUMBER_PARAM}`,
       required: true,
       example: '2',
     },
@@ -363,7 +361,7 @@ export const chainSetupMultisigFlow: FlowRecipe = {
         cosigner_addresses: ['{{cosigner_address}}'],
         threshold: '{{threshold}}',
       },
-      description: 'Update account permissions to add cosigner',
+      description: 'Replace account permissions with this account + cosigner',
     },
   ],
   tags: ['onchain', 'multisig', 'setup', 'permissions'],
@@ -384,11 +382,11 @@ export const chainCreateMultisigTxFlow: FlowRecipe = {
       name: 'to',
       description: 'Recipient TRON address',
       required: true,
-      example: 'TRfkpf6M4qFkeqANrgaC6TdGD6Ry4cveiy',
+      example: 'TKvSbBGaHUy8npTTSr2R9GQLLXEeGZ5y54',
     },
     {
       name: 'amount_sun',
-      description: 'Amount in SUN (1 TRX = 1,000,000 SUN)',
+      description: `Amount in SUN (1 TRX = 1,000,000 SUN)${NUMBER_PARAM}`,
       required: true,
       example: '1000000',
     },
@@ -415,11 +413,11 @@ export const chainSwapV3Flow: FlowRecipe = {
   id: 'chain_swap_v3',
   name: 'SunSwap V3 Swap (On-chain)',
   description:
-    'Estimate or execute a token swap via SunSwap V3 (concentrated liquidity). Pre-checks balance.',
+    'Quote a token swap via SunSwap V3 (concentrated liquidity). The swap itself is not part of this flow: ' +
+    'show the quote to the user first, then call chain_swap_v3 with action "execute" and the same parameters.',
   context: 'both',
   preconditions: [
     'On-chain capability configured',
-    'SunSwap V3 router configured (TL_SUNSWAP_V3_ROUTER)',
   ],
   params: [
     {
@@ -430,29 +428,25 @@ export const chainSwapV3Flow: FlowRecipe = {
     },
     {
       name: 'to_token',
-      description: 'Target token address or "TRX"',
+      description: 'Target token address ("TRX" is not supported by V3 swaps — use chain_swap to receive TRX)',
       required: true,
       example: 'TXLAQ63Xg1NAzckPwKHvzw7CSEmLMEqcdj',
     },
     {
       name: 'amount',
-      description: 'Input amount',
+      description: 'Input amount in the source token\'s smallest unit (SUN for TRX: 1 TRX = 1000000)',
       required: true,
       example: '1000000',
     },
     {
       name: 'fee_tier',
-      description: 'Pool fee tier in parts per million (500 = 0.05%, 3000 = 0.3%, 10000 = 1%)',
+      description: `Pool fee tier in parts per million (100 = 0.01%, 500 = 0.05%, 3000 = 0.3%, 10000 = 1%)${NUMBER_PARAM}${OPTIONAL_PARAM}`,
       required: false,
+      default: '3000',
       example: '3000',
     },
   ],
   steps: [
-    {
-      tool: 'chain_get_account',
-      input: {},
-      description: 'Pre-check: verify balance for swap',
-    },
     {
       tool: 'chain_swap_v3',
       input: {
@@ -463,17 +457,6 @@ export const chainSwapV3Flow: FlowRecipe = {
         fee_tier: '{{fee_tier}}',
       },
       description: 'Estimate swap output',
-    },
-    {
-      tool: 'chain_swap_v3',
-      input: {
-        action: 'execute',
-        from_token: '{{from_token}}',
-        to_token: '{{to_token}}',
-        amount: '{{amount}}',
-        fee_tier: '{{fee_tier}}',
-      },
-      description: 'Execute SunSwap V3 swap',
     },
   ],
   tags: ['onchain', 'swap', 'sunswap', 'v3', 'dex'],

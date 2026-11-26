@@ -1,3 +1,5 @@
+/** GasFree capability. Not wired up at the moment: the server does not register it. */
+
 import type {
   GasFreeCapability,
   GasFreeAccountInfo,
@@ -6,7 +8,9 @@ import type {
   GasFreeSendParams,
   GasFreeTxResult,
 } from '@tronlink/tronlink-mcp-core';
-import type { Wallet } from '@bankofai/agent-wallet';
+import type { Wallet } from '../wallet.js';
+import { assertTronAddress } from './tron-crypto.js';
+import { fetchWithTimeout } from './http.js';
 
 export interface GasFreeConfig {
   /**
@@ -15,7 +19,7 @@ export interface GasFreeConfig {
    * Nile: https://open-test.gasfree.io/nile/
    */
   baseUrl: string;
-  /** agent-wallet Wallet instance for signing */
+  /** Wallet whose selected account is used when no address is given */
   wallet: Wallet;
   /** GasFree API Key（申请: https://developer.gasfree.io） */
   apiKey?: string;
@@ -26,43 +30,12 @@ export interface GasFreeConfig {
 export class TronLinkGasFreeCapability implements GasFreeCapability {
   private config: GasFreeConfig;
   private wallet: Wallet;
-  private address!: string;
-  private initialized = false;
-  private initPromise: Promise<void> | null = null;
-  private generation = 0;
 
   constructor(config: GasFreeConfig) {
-    this.config = config;
+    // Paths are appended to the base URL, which ends in the network segment ("…/nile/")
+    const baseUrl = config.baseUrl.trim();
+    this.config = { ...config, baseUrl: baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/` };
     this.wallet = config.wallet;
-  }
-
-  /** Resolve wallet address. Guarded against concurrent, stale, and failed calls. */
-  async init(): Promise<void> {
-    if (this.initialized) return;
-    if (!this.initPromise) {
-      const gen = this.generation;
-      this.initPromise = (async () => {
-        try {
-          const addr = await this.wallet.getAddress();
-          if (gen !== this.generation) return; // stale — wallet swapped mid-init
-          this.address = addr;
-          this.initialized = true;
-        } catch (err) {
-          if (gen === this.generation) this.initPromise = null; // allow retry
-          throw err;
-        }
-      })();
-    }
-    return this.initPromise;
-  }
-
-  /** Replace the wallet and reset cached state so the next operation re-inits. */
-  swapWallet(wallet: Wallet): void {
-    this.wallet = wallet;
-    this.config = { ...this.config, wallet };
-    this.initialized = false;
-    this.initPromise = null;
-    this.generation++;
   }
 
   private async apiGet(path: string): Promise<any> {
@@ -77,7 +50,7 @@ export class TronLinkGasFreeCapability implements GasFreeCapability {
     }
 
     const url = `${this.config.baseUrl}${path}`;
-    const resp = await fetch(url, { headers });
+    const resp = await fetchWithTimeout(`GasFree GET ${path}`, url, { headers });
     if (!resp.ok) {
       const text = await resp.text().catch(() => '');
       throw new Error(`GasFree GET ${path} → ${resp.status}: ${text || resp.statusText}`);
@@ -85,33 +58,9 @@ export class TronLinkGasFreeCapability implements GasFreeCapability {
     return resp.json();
   }
 
-  private async apiPost(path: string, body: Record<string, unknown>): Promise<any> {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    if (this.config.apiKey) {
-      headers['X-API-KEY'] = this.config.apiKey;
-    }
-    if (this.config.apiSecret) {
-      headers['X-API-SECRET'] = this.config.apiSecret;
-    }
-
-    const url = `${this.config.baseUrl}${path}`;
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-    });
-    if (!resp.ok) {
-      const text = await resp.text().catch(() => '');
-      throw new Error(`GasFree POST ${path} → ${resp.status}: ${text || resp.statusText}`);
-    }
-    return resp.json();
-  }
-
   async getAccount(address?: string): Promise<GasFreeAccountInfo> {
-    await this.init();
-    const addr = address || this.address;
+    if (address) assertTronAddress('address', address);
+    const addr = address || (await this.wallet.getAddress());
 
     // Fetch supported tokens and account info in parallel
     const [tokenData, accountData] = await Promise.all([
@@ -146,11 +95,14 @@ export class TronLinkGasFreeCapability implements GasFreeCapability {
   }
 
   async getTransactions(params: GasFreeTransactionParams): Promise<GasFreeTransactionList> {
-    await this.init();
-    const addr = params.address || this.address;
+    if (params.address) assertTronAddress('address', params.address);
+    const addr = params.address || (await this.wallet.getAddress());
     const limit = params.limit ?? 20;
     const offset = params.offset ?? 0;
     const status = params.status ?? 'all';
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('Invalid limit: must be a whole number between 1 and 100.');
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid offset: must be a whole number of 0 or more.');
+    if (!['pending', 'success', 'failed', 'all'].includes(status)) throw new Error(`Invalid status: ${JSON.stringify(status)}.`);
 
     const queryParts: string[] = [
       `limit=${limit}`,
@@ -181,31 +133,12 @@ export class TronLinkGasFreeCapability implements GasFreeCapability {
     };
   }
 
-  async send(params: GasFreeSendParams): Promise<GasFreeTxResult> {
-    await this.init();
-    // Submit GasFree transfer via the official API
-    // See: https://gasfree.io/specification
-    const result = await this.apiPost('api/v1/gasfree/submit', {
-      from: this.address,
-      to: params.to,
-      amount: params.amount,
-      contract_address: params.contract_address,
-    });
-
-    if (result.code === 0 || result.success) {
-      return {
-        success: true,
-        tx_id: result.data?.tx_id ?? result.data?.txId ??
-          result.data?.transactionId ?? result.data?.hash,
-        message: result.message ?? `GasFree transfer submitted: ${params.amount} to ${params.to}`,
-        status: result.data?.status ?? 'pending',
-      };
-    }
-
-    return {
-      success: false,
-      message: result.message ?? result.error ?? 'GasFree transfer failed',
-      status: 'failed',
-    };
+  /**
+   * GasFree submits a transfer authorized by a TIP-712 permit signed by the
+   * user, which this server does not produce yet — an unsigned submission
+   * would only be rejected by the service.
+   */
+  async send(_params: GasFreeSendParams): Promise<GasFreeTxResult> {
+    throw new Error('GasFree transfers are not supported yet.');
   }
 }

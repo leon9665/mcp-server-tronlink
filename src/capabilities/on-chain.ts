@@ -1,7 +1,8 @@
-import { addressToHex, base58CheckDecode } from './tron-crypto.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
-import type { Wallet } from '@bankofai/agent-wallet';
-import { signTransaction as signTxWithWallet } from '../wallet.js';
+import { addressToHex, hexToAddress, assertTransactionId, assertTronAddress, base58CheckDecode, extendTransactionExpiration } from './tron-crypto.js';
+import { keccak_256 } from '@noble/hashes/sha3.js';
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
+import { isRequestCancelled, onRequestCancelled, type Wallet } from '../wallet.js';
+import { fetchWithTimeout } from './http.js';
 import type {
   OnChainCapability,
   ChainAccountInfo,
@@ -29,20 +30,22 @@ import type {
 // ── Configuration ──────────────────────────────────────────
 
 export interface OnChainConfig {
-  /** agent-wallet Wallet instance for signing */
+  /** Wallet instance for signing */
   wallet: Wallet;
   /** TronGrid full-node URL, e.g. https://nile.trongrid.io */
   tronGridUrl: string;
   /** Optional TronGrid API key (required on mainnet) */
   tronGridApiKey?: string;
-  /** Optional co-signer wallet instance */
-  cosignerWallet?: Wallet;
+  /** Network id (e.g. "tron:nile") — detected from tronGridUrl if omitted */
+  network?: string;
   /** Optional SunSwap V2 router address (base58) — defaults to the official router for the detected network */
   sunswapRouter?: string;
   /** Optional SunSwap V3 SwapRouter address (base58) — defaults to the official router for the detected network */
   sunswapV3Router?: string;
   /** WTRX address — auto-detected from network if omitted */
   wtrxAddress?: string;
+  /** Highest slippage tolerance (percent) a swap may request — defaults to 5 */
+  maxSlippagePercent?: number;
 }
 
 // ── Network-aware SunSwap constants ──
@@ -58,12 +61,15 @@ interface SwapNetworkConstants {
   trxAddress: string;
 }
 
+/** The address the Router API uses for TRX itself (the zero address) */
+const TRX_ADDRESS = 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb';
+
 const SWAP_MAINNET: SwapNetworkConstants = {
   wtrx: 'TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR',
   v2Router: 'TNJVzGqKBWkJxJB5XYSqGAwUTV15U24pPq',
   v3Router: 'TQAvWQpT9H916GckwWDJNhYZvQMkuRL7PN',
   routerApiUrl: 'https://rot.endjgfsv.link',
-  trxAddress: 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb',
+  trxAddress: TRX_ADDRESS,
 };
 
 const SWAP_NILE: SwapNetworkConstants = {
@@ -71,8 +77,23 @@ const SWAP_NILE: SwapNetworkConstants = {
   v2Router: 'TYMjxCXfqLpMWW1QToP6hbcjpion7EE25p',
   v3Router: 'TFkswj6rUfK3cQtFGzungCkNXxD2UCpEVD',
   routerApiUrl: 'https://tnrouter.endjgfsv.link',
-  trxAddress: 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb',
+  trxAddress: TRX_ADDRESS,
 };
+
+/** Genesis block IDs, which identify the chain a node serves. */
+const GENESIS_BLOCK_IDS: Record<string, string> = {
+  'tron:mainnet': '00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc',
+  'tron:nile': '0000000000000000d698d4192c56cb6be724a558448e2684802de4d6cd8690dc',
+  'tron:shasta': '0000000000000000de1aa88295e1fcf982742f773e0419c5a9c134c994a9059e',
+};
+
+/** Network id ("tron:nile") from a keyword in the URL, mainnet otherwise. */
+function detectNetworkId(url: string): string {
+  const lower = url.toLowerCase();
+  if (lower.includes('nile')) return 'tron:nile';
+  if (lower.includes('shasta')) return 'tron:shasta';
+  return 'tron:mainnet';
+}
 
 function detectNetwork(tronGridUrl: string): 'mainnet' | 'nile' {
   const lower = tronGridUrl.toLowerCase();
@@ -80,8 +101,8 @@ function detectNetwork(tronGridUrl: string): 'mainnet' | 'nile' {
   return 'mainnet';
 }
 
-function getSwapConstants(tronGridUrl: string): SwapNetworkConstants {
-  return detectNetwork(tronGridUrl) === 'nile' ? SWAP_NILE : SWAP_MAINNET;
+function getSwapConstants(tronGridUrl: string, network?: string): SwapNetworkConstants {
+  return detectNetwork(network ?? tronGridUrl) === 'nile' ? SWAP_NILE : SWAP_MAINNET;
 }
 
 // ── SunSwap Router API (from sun-mcp-server) ───────────────
@@ -94,6 +115,8 @@ interface RouterAPIRoute {
   tokens: string[];
   symbols: string[];
   poolVersions: string[];
+  /** Fee tier of each hop (hundredths of a basis point), aligned with `tokens` */
+  poolFees?: string[];
   impact: string;
 }
 
@@ -108,34 +131,264 @@ async function fetchRouterAPI(
   fromToken: string,
   toToken: string,
   amountIn: string,
+  poolTypes: string,
 ): Promise<RouterAPIResponse> {
   const url = new URL('/swap/routerUniversal', baseUrl);
   url.searchParams.append('fromToken', fromToken);
   url.searchParams.append('toToken', toToken);
   url.searchParams.append('amountIn', amountIn);
-  url.searchParams.append('typeList', '');
+  url.searchParams.append('typeList', poolTypes);
   url.searchParams.append('maxCost', '3');
   url.searchParams.append('includeUnverifiedV4Hook', 'true');
 
-  const response = await fetch(url.toString(), {
+  const response = await fetchWithTimeout('SunSwap router API', url.toString(), {
     method: 'GET',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
   });
 
   if (!response.ok) {
-    throw new Error(`Router API HTTP error: ${response.status}`);
+    throw new Error(
+      `The SunSwap quote service (${url.host}) answered HTTP ${response.status}. It may be temporarily unavailable — try again later.`,
+    );
   }
 
   const data = (await response.json()) as RouterAPIResponse;
   if (data.code !== 0) {
-    throw new Error(`Router API error: ${data.message}`);
+    throw new Error(`The SunSwap quote service (${url.host}) reported an error: ${data.message}`);
   }
   return data;
+}
+
+/**
+ * Router API pool types for each swap tool. WTRX is the TRX ⇄ WTRX wrapping
+ * step, which the routers perform themselves.
+ */
+const V2_POOL_TYPES = 'SUNSWAP_V2,WTRX';
+const V3_POOL_TYPES = 'SUNSWAP_V3,WTRX';
+
+/**
+ * The token path and pool versions of a route, with TRX replaced by WTRX and
+ * the wrapping steps removed — the path a router contract is called with.
+ */
+function routeHops(route: RouterAPIRoute, trx: string, wtrx: string): { path: string[]; versions: string[]; fees: number[] } {
+  const tokens = route.tokens.map((t) => (t === trx ? wtrx : t));
+  const path = tokens.slice(0, 1);
+  const versions: string[] = [];
+  const fees: number[] = [];
+  for (let i = 1; i < tokens.length; i++) {
+    if (tokens[i] === path[path.length - 1]) continue; // TRX ⇄ WTRX
+    path.push(tokens[i]);
+    versions.push(String(route.poolVersions[i - 1]).toLowerCase());
+    fees.push(Number(route.poolFees?.[i - 1]));
+  }
+  return { path, versions, fees };
+}
+
+/**
+ * The route with the highest quoted output among those `accept` allows.
+ * Only routes that swap exactly `quoted` — its tokens and amount — count.
+ */
+function bestRouteWhere(
+  routes: RouterAPIRoute[],
+  accept: (versions: string[], fees: number[]) => boolean,
+  quoted: { from: string; to: string; amountIn: bigint },
+  trx: string,
+  wtrx: string,
+): { route: RouterAPIRoute; path: string[] } | undefined {
+  const [from, to] = [quoted.from, quoted.to].map((t) => (t === trx ? wtrx : t));
+  let best: { route: RouterAPIRoute; path: string[]; out: bigint } | undefined;
+  for (const route of routes) {
+    if (!Array.isArray(route.tokens) || String(route.amountInRaw) !== String(quoted.amountIn)) continue;
+    const { path, versions, fees } = routeHops(route, trx, wtrx);
+    if (path[0] !== from || path[path.length - 1] !== to) continue;
+    if (versions.length === 0 || !accept(versions, fees)) continue;
+    // An unusable quote is still returned, so the swap is refused with that reason
+    const out = /^\d+$/.test(String(route.amountOutRaw)) ? BigInt(route.amountOutRaw) : -1n;
+    if (!best || out > best.out) best = { route, path, out };
+  }
+  return best;
 }
 
 // ── Helpers ────────────────────────────────────────────────
 
 const SUN_PER_TRX = 1_000_000;
+
+// ── Swap slippage bounds (percent) ──
+const DEFAULT_SLIPPAGE_PERCENT = 0.5;
+const MIN_SLIPPAGE_PERCENT = 0.01;
+const DEFAULT_MAX_SLIPPAGE_PERCENT = 5;
+const BPS_PER_PERCENT = 100;
+
+/**
+ * Minimum acceptable output for a swap, given the quoted output and a
+ * validated slippage tolerance. Computed in basis points to avoid rounding
+ * small tolerances down to zero.
+ */
+function minAmountOut(expectedOutRaw: string, slippagePercent: number): bigint {
+  if (!/^\d+$/.test(String(expectedOutRaw)) || BigInt(expectedOutRaw) === 0n) {
+    throw new Error(
+      `The swap route quotes no usable output (${JSON.stringify(expectedOutRaw)}); ` +
+      'not sending a swap without price protection.',
+    );
+  }
+  const expectedOut = BigInt(expectedOutRaw);
+  const slippageBps = BigInt(Math.round(slippagePercent * BPS_PER_PERCENT));
+  return expectedOut - (expectedOut * slippageBps) / BigInt(100 * BPS_PER_PERCENT);
+}
+
+/** Validate a swap's tokens and amount; amounts are in the input token's smallest unit. */
+function validateSwapTokens(params: { from_token: string; to_token: string; amount: string }): {
+  amountIn: bigint;
+  isTrxIn: boolean;
+  isTrxOut: boolean;
+} {
+  // The Router API's TRX address means TRX too — as a token it would be the zero address
+  const isTrx = (token: string) => String(token).toUpperCase() === 'TRX' || token === TRX_ADDRESS;
+  const isTrxIn = isTrx(params.from_token);
+  const isTrxOut = isTrx(params.to_token);
+  if (!isTrxIn) assertTronAddress('from_token', params.from_token);
+  if (!isTrxOut) assertTronAddress('to_token', params.to_token);
+  if ((isTrxIn && isTrxOut) || (!isTrxIn && !isTrxOut && to20ByteHex(params.from_token) === to20ByteHex(params.to_token))) {
+    throw new Error('from_token and to_token must be different.');
+  }
+  // TRX input travels as call_value, a JSON number
+  const amountIn = parseTokenAmount('amount', params.amount, isTrxIn ? BigInt(Number.MAX_SAFE_INTEGER) : MAX_UINT256);
+  return { amountIn, isTrxIn, isTrxOut };
+}
+
+/**
+ * Extra lifetime given to a transaction before it is sent to the wallet.
+ * Nodes build transactions that expire in ~60s; the user gets up to 5 minutes
+ * to confirm in TronLink, so the transaction must outlive that window.
+ */
+const SIGNING_WINDOW_MS = 10 * 60 * 1000;
+
+/** How far past its expiration the chain must be before an unsettled transaction counts as expired. */
+const EXPIRY_MARGIN_MS = 60 * 1000;
+
+/** How often / how long to look for a transaction on-chain after an unclear broadcast (a block is ~3s). */
+const BROADCAST_LOOKUP_INTERVAL_MS = 3000;
+const BROADCAST_LOOKUP_ATTEMPTS = 3;
+
+/** How long to wait for a contract call's execution result after broadcasting (attempts × interval). */
+const EXECUTION_LOOKUP_ATTEMPTS = 10;
+
+/** Marks a fingerprint of chain_get_history's own, which carries the cursors of both of its lists. */
+const HISTORY_CURSOR = 'tl1:';
+
+/** A broadcast whose outcome is not known yet: the transaction may still land. */
+export class OutcomeUnknownError extends Error {}
+
+/**
+ * An error message without the "Failed to …: " a core tool handler puts in
+ * front of every error — wrong for an unknown outcome, which is no failure:
+ * the transaction may still go through, and a retry would repeat it.
+ */
+export function withoutFailurePrefix(message: string): string {
+  return message.replace(/^Failed to [^:]*: (?=The outcome is unknown)/, '');
+}
+
+/** How the outcome of a broadcast transaction was established. */
+type BroadcastStatus =
+  /** contract call included in a block and executed successfully */
+  | 'confirmed'
+  /** contract call broadcast, but no execution result yet */
+  | 'pending'
+  /** not a contract call: the node validates it before accepting it */
+  | 'accepted';
+
+interface BroadcastOutcome {
+  success: boolean;
+  txId: string;
+  status: BroadcastStatus;
+  /** the events a confirmed contract call emitted */
+  logs?: Array<{ address?: string; topics?: string[]; data?: string }>;
+}
+
+/** keccak256("Transfer(address,address,uint256)"): the event a TRC20 token emits when it moves tokens. */
+const TRANSFER_EVENT = 'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+
+/** A TRC20 transfer: what to look for in the events of the transaction that makes it. */
+interface ExpectedTransfer {
+  token: string;
+  from: string;
+  to: string;
+}
+
+/**
+ * How many tokens a confirmed call made `token` move from `from` to `to`,
+ * from its Transfer events. A token can refuse a transfer without reverting —
+ * the call then succeeds and nothing moves — or keep part of it as a fee. Its
+ * return value does not tell: USDT returns false on success.
+ */
+function tokensMoved(logs: BroadcastOutcome['logs'], { token, from, to }: ExpectedTransfer): bigint {
+  return (logs ?? [])
+    .filter((log) =>
+      log.address?.toLowerCase() === to20ByteHex(token) &&
+      log.topics?.[0] === TRANSFER_EVENT &&
+      log.topics[1]?.slice(-40) === to20ByteHex(from) &&
+      log.topics[2]?.slice(-40) === to20ByteHex(to) &&
+      /^[0-9a-f]{1,64}$/i.test(log.data ?? ''))
+    .reduce((sum, log) => sum + BigInt('0x' + log.data), 0n);
+}
+
+/** Said of a confirmed transfer whose token recorded no tokens moving to the recipient. */
+function noTransferMessage(txId: string, to: string): string {
+  return `Transaction ${txId} was confirmed, but the token recorded no transfer to ${to}: it may have refused it ` +
+    'without failing the call. Check the balances before sending again.';
+}
+
+/** Contract calls can fail during execution even after the node accepted them. */
+function isContractCall(tx: Record<string, unknown>): boolean {
+  const rawData = tx.raw_data as { contract?: Array<{ type?: string }> } | undefined;
+  return rawData?.contract?.[0]?.type === 'TriggerSmartContract';
+}
+
+/** The Router API gives the price impact as a fraction ("-0.2047" is −20.47%). */
+function impactPercent(impact: string | undefined): string | undefined {
+  const fraction = Number(impact);
+  return impact && Number.isFinite(fraction) ? `${(fraction * 100).toFixed(2)}%` : undefined;
+}
+
+/** Suffix for result messages of contract calls whose execution result is not known yet. */
+function pendingNote(outcome: BroadcastOutcome): string {
+  return outcome.status === 'pending'
+    ? ` (broadcast, execution result not known yet — check transaction ${outcome.txId})`
+    : '';
+}
+
+/** Node messages are usually hex-encoded UTF-8, but not always — decode only when they are. */
+function decodeNodeMessage(message: unknown): string {
+  const text = String(message ?? '');
+  return /^(?:[0-9a-fA-F]{2})+$/.test(text) ? Buffer.from(text, 'hex').toString('utf8') : text;
+}
+
+/** Short reason for a failed contract execution, from a gettransactioninfobyid result. */
+function describeExecutionFailure(info: any): string {
+  const parts = [String(info.receipt?.result ?? info.result ?? 'FAILED')];
+  const returned = info.contractResult?.[0];
+  // Error(string) revert: selector 08c379a0 + ABI-encoded string
+  const revertReason = typeof returned === 'string' && returned.startsWith('08c379a0')
+    ? decodeAbiString(returned.slice(8))
+    : '';
+  if (revertReason) {
+    parts.push(revertReason);
+  } else if (info.resMessage) {
+    parts.push(decodeNodeMessage(info.resMessage));
+  }
+  return parts.join(': ');
+}
+
+/**
+ * The return value of a constant call, or undefined if the call failed. A
+ * reverted call still answers `result: true` (with a message), its data being
+ * the revert reason — only `transaction.ret` tells the two apart.
+ */
+function constantValue(response: any): string | undefined {
+  if (response?.result?.result !== true || response?.transaction?.ret?.[0]?.ret === 'FAILED') return undefined;
+  const value = response.constant_result?.[0];
+  return typeof value === 'string' && /^[0-9a-fA-F]+$/.test(value) ? value : undefined;
+}
 
 /** Decode an ABI-encoded string return value (offset + length + data). */
 function decodeAbiString(hex: string): string {
@@ -156,9 +409,68 @@ function decodeAbiString(hex: string): string {
   }
 }
 
-/** Convert a TRX string / number to SUN (integer). */
-function toSun(trx: string | number): number {
-  return Math.round(Number(trx) * SUN_PER_TRX);
+// ── Input validation ──
+// These values end up in transactions the user is asked to sign. The node
+// accepts some invalid ones (a 0-token transfer) and rejects others only with
+// a raw Java exception, so they are checked here, before the wallet is used.
+
+/** Convert a TRX amount ("1.5" or 1.5) to SUN exactly — no rounding, no float error. */
+function parseTrxAmount(field: string, value: unknown): number {
+  const text = typeof value === 'number' ? String(value) : typeof value === 'string' ? value.trim() : '';
+  const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(text);
+  if (!match) {
+    throw new Error(
+      `Invalid ${field}: ${JSON.stringify(value)}. Must be a TRX amount with at most 6 decimals, e.g. "1.5".`,
+    );
+  }
+  const sun = BigInt(match[1]) * BigInt(SUN_PER_TRX) + BigInt((match[2] ?? '').padEnd(6, '0'));
+  if (sun === 0n) throw new Error(`Invalid ${field}: must be greater than 0.`);
+  if (sun > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error(`Invalid ${field}: ${text} TRX is too large.`);
+  return Number(sun);
+}
+
+const MAX_UINT256 = (1n << 256n) - 1n;
+
+/** A token amount in the token's smallest unit: a positive whole number. */
+function parseTokenAmount(field: string, value: unknown, max = MAX_UINT256): bigint {
+  const text = typeof value === 'number' && Number.isSafeInteger(value) ? String(value)
+    : typeof value === 'string' ? value.trim() : '';
+  if (!/^\d+$/.test(text) || BigInt(text) === 0n) {
+    throw new Error(
+      `Invalid ${field}: ${JSON.stringify(value)}. Must be a positive whole number in the token's smallest unit ` +
+      '(e.g. "1500000" for 1.5 of a 6-decimal token).',
+    );
+  }
+  const amount = BigInt(text);
+  if (amount > max) throw new Error(`Invalid ${field}: ${text} is too large.`);
+  return amount;
+}
+
+/** ABI selector (first 4 bytes of the keccak-256 hash) of a function signature, as hex. */
+function selector(signature: string): string {
+  return bytesToHex(keccak_256(utf8ToBytes(signature))).slice(0, 8);
+}
+
+/** ABI-encode the `bytes[]` argument of `multicall(bytes[])`. */
+function encodeBytesArray(items: string[]): string {
+  const padded = items.map((hex) => hex.padEnd(Math.ceil(hex.length / 64) * 64, '0'));
+  let offset = items.length * 32;
+  const offsets = padded.map((hex) => {
+    const at = offset;
+    offset += 32 + hex.length / 2;
+    return uint256Hex(at);
+  });
+  const tails = items.map((hex, i) => uint256Hex(hex.length / 2) + padded[i]);
+  return uint256Hex(32) + uint256Hex(items.length) + offsets.join('') + tails.join('');
+}
+
+/** Fee tiers of SunSwap V3 pools (hundredths of a basis point). */
+const V3_FEE_TIERS = [100, 500, 3000, 10000];
+
+function assertPositiveInteger(field: string, value: unknown, max = Number.MAX_SAFE_INTEGER): asserts value is number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > max) {
+    throw new Error(`Invalid ${field}: ${JSON.stringify(value)}. Must be a whole number between 1 and ${max}.`);
+  }
 }
 
 /** Left-pad a hex string to the given byte-width (default 32 bytes = 64 hex chars). */
@@ -204,53 +516,22 @@ function to20ByteHex(address: string): string {
 export class TronLinkOnChainCapability implements OnChainCapability {
   private config: OnChainConfig;
   private wallet: Wallet;
-  private address!: string;
-  private addressHex!: string;
   private swapConstants: SwapNetworkConstants;
-  private initialized = false;
-  private initPromise: Promise<void> | null = null;
-  private generation = 0;
+  private nodeNetworkCheck: Promise<void> | null = null;
+  /** Transactions sent whose outcome was not known yet, by txID, with their expiration (ms). */
+  private unsettled = new Map<string, { expiration: number; approval: boolean; transfer?: ExpectedTransfer }>();
+  /** The value-moving call being executed, if any — they run one at a time (see `oneAtATime`). */
+  private queue: Promise<unknown> = Promise.resolve();
+  /** Whether a token contract is a TRC721 one, by address (see `isNft`). */
+  private nftContracts = new Map<string, boolean>();
 
   constructor(config: OnChainConfig) {
     this.config = config;
     this.wallet = config.wallet;
-    this.swapConstants = getSwapConstants(config.tronGridUrl);
-  }
-
-  /** Resolve wallet address. Guarded against concurrent, stale, and failed calls. */
-  async init(): Promise<void> {
-    if (this.initialized) return;
-    if (!this.initPromise) {
-      const gen = this.generation;
-      this.initPromise = (async () => {
-        try {
-          const addr = await this.wallet.getAddress();
-          if (gen !== this.generation) return; // stale — wallet swapped mid-init
-          this.address = addr;
-          this.addressHex = addressToHex(addr);
-          this.initialized = true;
-        } catch (err) {
-          if (gen === this.generation) this.initPromise = null; // allow retry
-          throw err;
-        }
-      })();
-    }
-    return this.initPromise;
-  }
-
-  /** Replace the wallet and reset cached state so the next operation re-inits. */
-  swapWallet(wallet: Wallet, cosignerWallet?: Wallet): void {
-    this.wallet = wallet;
-    this.config = { ...this.config, wallet, cosignerWallet: cosignerWallet ?? this.config.cosignerWallet };
-    this.initialized = false;
-    this.initPromise = null;
-    this.generation++;
-  }
-
-  private ensureInit(): void {
-    if (!this.initialized) {
-      throw new Error('OnChainCapability not initialized. Call init() first.');
-    }
+    this.swapConstants = getSwapConstants(config.tronGridUrl, config.network);
+    if (config.sunswapRouter) assertTronAddress('TL_SUNSWAP_ROUTER', config.sunswapRouter);
+    if (config.sunswapV3Router) assertTronAddress('TL_SUNSWAP_V3_ROUTER', config.sunswapV3Router);
+    if (config.wtrxAddress) assertTronAddress('TL_WTRX_ADDRESS', config.wtrxAddress);
   }
 
   // ── Internal: HTTP helpers ──────────────────────────────
@@ -267,7 +548,7 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     }
 
     const url = `${this.config.tronGridUrl}${path}`;
-    const resp = await fetch(url, {
+    const resp = await fetchWithTimeout(`TronGrid POST ${path}`, url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
@@ -278,7 +559,16 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       throw new Error(`TronGrid POST ${path} → ${resp.status}: ${text || resp.statusText}`);
     }
 
-    return resp.json();
+    const data = await resp.json();
+    if (data === null || typeof data !== 'object') {
+      throw new Error(`TronGrid POST ${path} returned no usable answer (${JSON.stringify(data)})`);
+    }
+    // A node reports a failed query with HTTP 200 and an "Error" field: read
+    // as an answer, it would pass for "no such transaction" or a zero balance
+    if (path.startsWith('/wallet/get') && 'Error' in data) {
+      throw new Error(`TronGrid POST ${path} failed: ${decodeNodeMessage(data.Error)}`);
+    }
+    return data;
   }
 
   private async tronGridGet(path: string): Promise<any> {
@@ -288,7 +578,7 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     }
 
     const url = `${this.config.tronGridUrl}${path}`;
-    const resp = await fetch(url, { headers });
+    const resp = await fetchWithTimeout(`TronGrid GET ${path}`, url, { headers });
 
     if (!resp.ok) {
       const text = await resp.text().catch(() => '');
@@ -300,51 +590,228 @@ export class TronLinkOnChainCapability implements OnChainCapability {
 
   /**
    * Sign a transaction and broadcast it.
-   * Returns { success, txId }.
+   * Returns { success, txId }. `approval` marks a swap's token approval.
    */
   private async signAndBroadcast(
     unsignedTx: Record<string, unknown>,
-  ): Promise<{ success: boolean; txId: string }> {
-    const signedTx = await signTxWithWallet(this.wallet, unsignedTx);
+    { approval = false, transfer }: { approval?: boolean; transfer?: ExpectedTransfer } = {},
+  ): Promise<BroadcastOutcome> {
+    await this.verifyNodeNetwork();
+    // Checked as the node returned it: extending the expiration recomputes the txID
+    assertTransactionId(unsignedTx);
+    const tx = extendTransactionExpiration(unsignedTx, SIGNING_WINDOW_MS);
+    const signedTx = await this.wallet.signTransaction(tx);
+    const txId = (tx.txID as string) || '';
+    // The client gave up while you were confirming: it would never see the result
+    if (isRequestCancelled()) {
+      throw new Error('The request was cancelled after you confirmed, so the transaction was not broadcast: nothing was sent.');
+    }
+    // The guard ran before the confirmation, which can take minutes: a transaction
+    // whose result its cancelled client never saw may have been put back since
+    const [open] = this.unsettled.keys();
+    if (open) {
+      throw new Error(
+        `Transaction ${open}, sent earlier, was left without a known outcome while this one waited for your confirmation, ` +
+        'so this one was not broadcast: nothing was sent. Call again — the earlier transaction is checked first.',
+      );
+    }
 
-    const result = await this.tronGridPost('/wallet/broadcasttransaction', signedTx);
+    // Remembered until its outcome is known and returned: kept while it is
+    // still open, or when the cancelled client never sees it
+    // (see assertNoUnsettledTransactions).
+    const entry = {
+      expiration: (tx.raw_data as { expiration?: number } | undefined)?.expiration ?? Number.POSITIVE_INFINITY,
+      approval,
+      transfer,
+    };
+    this.unsettled.set(txId, entry);
+    try {
+      const outcome = await this.broadcast(tx, signedTx, txId);
+      if (outcome.status !== 'pending' && !isRequestCancelled()) {
+        this.unsettled.delete(txId);
+        // Cancelled before the result reaches the client (e.g. at a later
+        // step of run_steps), the client never sees it either
+        onRequestCancelled(() => this.unsettled.set(txId, entry));
+      }
+      return outcome;
+    } catch (err) {
+      // Rejected by the node, or failed on-chain: it did not happen
+      if (!(err instanceof OutcomeUnknownError)) this.unsettled.delete(txId);
+      throw err;
+    }
+  }
+
+  private async broadcast(
+    tx: Record<string, unknown>,
+    signedTx: Record<string, unknown>,
+    txId: string,
+  ): Promise<BroadcastOutcome> {
+    let result: any;
+    try {
+      result = await this.tronGridPost('/wallet/broadcasttransaction', signedTx);
+    } catch (err) {
+      // The request failed, but the node may still have received the signed
+      // transaction — it stays valid until it expires. Reporting a plain
+      // failure here invites a retry that sends the funds a second time.
+      if (await this.isTransactionOnChain(txId, BROADCAST_LOOKUP_ATTEMPTS)) {
+        return this.withExecutionResult(tx, txId);
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new OutcomeUnknownError(this.unknownOutcomeMessage(tx, txId, `broadcast request failed: ${detail}`));
+    }
 
     if (result.result === true) {
-      return {
-        success: true,
-        txId: (result.txid as string) || (unsignedTx.txID as string) || '',
-      };
+      return this.withExecutionResult(tx, (result.txid as string) || txId);
+    }
+
+    // A rejection names its reason (`code`, or `Error`). An answer without one —
+    // an empty body from a gateway, say — tells nothing about what the node did
+    // with the transaction. Neither does a duplicate: the node already holds it,
+    // so give it time to land — and if it doesn't, the outcome is still open.
+    const rejected = typeof result.code === 'string' || result.Error !== undefined;
+    const duplicate = result.code === 'DUP_TRANSACTION_ERROR';
+    if (await this.isTransactionOnChain(txId, duplicate || !rejected ? BROADCAST_LOOKUP_ATTEMPTS : 1)) {
+      return this.withExecutionResult(tx, txId);
+    }
+    if (duplicate) {
+      throw new OutcomeUnknownError(this.unknownOutcomeMessage(tx, txId, 'the node already holds it'));
+    }
+    if (!rejected) {
+      throw new OutcomeUnknownError(this.unknownOutcomeMessage(tx, txId, 'the node\'s answer to the broadcast could not be read'));
     }
 
     // Decode hex error messages from TronGrid
-    let errorMsg = result.message || result.Error || 'Broadcast failed';
-    if (typeof errorMsg === 'string' && /^[0-9a-fA-F]+$/.test(errorMsg)) {
-      try {
-        errorMsg = Buffer.from(errorMsg, 'hex').toString('utf8');
-      } catch {
-        // keep original
-      }
-    }
-    throw new Error(String(errorMsg));
+    const errorMsg = decodeNodeMessage(result.message || result.Error || 'Broadcast failed');
+    throw new Error(`${String(errorMsg)} (transaction ${txId} was not broadcast)`);
   }
 
-  /** Return the given address or fall back to the wallet's own address. */
-  private resolveAddress(address?: string): string {
-    return address || this.address;
+  /**
+   * For a broadcast contract call, wait for its execution result: a call that
+   * reverts or runs out of energy is still included in a block (and charged),
+   * so "broadcast accepted" alone does not mean the transfer or swap happened.
+   */
+  private async withExecutionResult(tx: Record<string, unknown>, txId: string): Promise<BroadcastOutcome> {
+    if (!isContractCall(tx)) return { success: true, txId, status: 'accepted' };
+
+    for (let attempt = 1; attempt <= EXECUTION_LOOKUP_ATTEMPTS; attempt++) {
+      let info: any;
+      try {
+        info = await this.tronGridPost('/wallet/gettransactioninfobyid', { value: txId });
+      } catch {
+        // node unreachable — try again
+      }
+      if (info?.id) {
+        const receipt = info.receipt?.result;
+        if (info.result === 'FAILED' || (receipt && receipt !== 'SUCCESS')) {
+          throw new Error(
+            `Transaction ${txId} was included in block ${info.blockNumber} but its contract call failed ` +
+            `(${describeExecutionFailure(info)}); the call was reverted and only the fee ` +
+            `(${(info.fee ?? 0) / SUN_PER_TRX} TRX) was charged.`,
+          );
+        }
+        return { success: true, txId, status: 'confirmed', logs: Array.isArray(info.log) ? info.log : [] };
+      }
+      if (attempt < EXECUTION_LOOKUP_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, BROADCAST_LOOKUP_INTERVAL_MS));
+      }
+    }
+    return { success: true, txId, status: 'pending' };
+  }
+
+  /**
+   * Make sure TL_TRONGRID_URL serves the network this server is configured for.
+   * TronLink is switched to the configured network and shows it while the
+   * user confirms, but the transaction is built on — and only valid for —
+   * the node's chain. A mismatch would let "Nile" be shown for a mainnet
+   * transaction, so signing is refused until the configuration agrees.
+   */
+  private verifyNodeNetwork(): Promise<void> {
+    if (!this.nodeNetworkCheck) {
+      const expected = this.config.network ?? detectNetworkId(this.config.tronGridUrl);
+      this.nodeNetworkCheck = this.tronGridPost('/wallet/getblockbynum', { num: 0 }).then((genesis) => {
+        if (!/^[0-9a-f]{64}$/i.test(String(genesis?.blockID))) {
+          throw new Error('Could not read the genesis block from TL_TRONGRID_URL to check its network; nothing was signed. Try again.');
+        }
+        const actual = Object.entries(GENESIS_BLOCK_IDS).find(([, id]) => id === genesis?.blockID)?.[0];
+        if (actual !== expected) {
+          throw new Error(
+            `TL_TRONGRID_URL serves ${actual ? actual.slice('tron:'.length) : 'an unknown network'}, ` +
+            `but this server is configured for ${expected.slice('tron:'.length)} and TronLink signs on that network. ` +
+            'Refusing to sign — make TL_NETWORK and TL_TRONGRID_URL agree.',
+          );
+        }
+      });
+      // Retry after a lookup failure; a real mismatch simply fails again
+      this.nodeNetworkCheck.catch(() => { this.nodeNetworkCheck = null; });
+    }
+    return this.nodeNetworkCheck;
+  }
+
+  /** SunSwap is deployed on mainnet and Nile only; elsewhere the router addresses would be wrong. */
+  private assertSwapNetwork(): void {
+    const network = this.config.network ?? detectNetworkId(this.config.tronGridUrl);
+    if (network !== 'tron:mainnet' && network !== 'tron:nile') {
+      throw new Error(`Swaps are not available on ${network.slice('tron:'.length)}: SunSwap runs on mainnet and Nile only.`);
+    }
+  }
+
+  /** Error text for a broadcast whose outcome cannot be established yet. */
+  private unknownOutcomeMessage(tx: Record<string, unknown>, txId: string, reason: string): string {
+    const expiration = (tx.raw_data as { expiration?: number } | undefined)?.expiration;
+    return (
+      `The outcome is unknown (${reason}): transaction ${txId} is not on-chain yet` +
+      (expiration ? ` but stays valid until ${new Date(expiration).toISOString()}` : '') +
+      '. Check it by txID before retrying, to avoid sending twice.'
+    );
+  }
+
+  /** Look the transaction up on-chain, retrying a few times. Lookup errors count as "not found". */
+  private async isTransactionOnChain(txId: string, attempts: number): Promise<boolean> {
+    if (!txId) return false;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      try {
+        const found = await this.tronGridPost('/wallet/gettransactionbyid', { value: txId });
+        if (found?.txID === txId) return true;
+      } catch {
+        // node unreachable — try again
+      }
+      if (attempt < attempts) {
+        await new Promise((resolve) => setTimeout(resolve, BROADCAST_LOOKUP_INTERVAL_MS));
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Validate the caller's slippage tolerance (percent). Out-of-range values
+   * are rejected rather than clamped: a tolerance near 100% sets the minimum
+   * output to zero and removes the swap's price protection entirely.
+   */
+  private resolveSlippage(slippage: unknown): number {
+    const max = this.config.maxSlippagePercent ?? DEFAULT_MAX_SLIPPAGE_PERCENT;
+    // The default must not be looser than a lower configured maximum
+    if (slippage === undefined || slippage === null) return Math.min(DEFAULT_SLIPPAGE_PERCENT, max);
+    if (typeof slippage !== 'number' || !Number.isFinite(slippage) || slippage < MIN_SLIPPAGE_PERCENT || slippage > max) {
+      throw new Error(
+        `Invalid slippage: ${typeof slippage === 'number' ? slippage : JSON.stringify(slippage)}. ` +
+        `Must be a percentage between ${MIN_SLIPPAGE_PERCENT} and ${max}.`,
+      );
+    }
+    return slippage;
   }
 
   // ── 1. getAddress ───────────────────────────────────────
 
   async getAddress(): Promise<{ address: string; addressHex: string }> {
-    await this.init();
-    return { address: this.address, addressHex: this.addressHex };
+    const address = await this.wallet.getAddress();
+    return { address, addressHex: addressToHex(address) };
   }
 
   // ── 2. getAccount ───────────────────────────────────────
 
   async getAccount(address?: string): Promise<ChainAccountInfo> {
-    await this.init();
-    const addr = this.resolveAddress(address);
+    if (address !== undefined) assertTronAddress('address', address);
+    const addr = address || (await this.wallet.getAddress());
 
     const [account, resources] = await Promise.all([
       this.tronGridPost('/wallet/getaccount', { address: addr, visible: true }),
@@ -380,8 +847,8 @@ export class TronLinkOnChainCapability implements OnChainCapability {
   // ── 3. getTokens ────────────────────────────────────────
 
   async getTokens(address?: string): Promise<ChainTokensInfo> {
-    await this.init();
-    const addr = this.resolveAddress(address);
+    if (address !== undefined) assertTronAddress('address', address);
+    const addr = address || (await this.wallet.getAddress());
 
     const [v1Data, account] = await Promise.all([
       this.tronGridGet(`/v1/accounts/${addr}`),
@@ -400,20 +867,20 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       }
     }
 
-    // Query symbol/name/decimals for all TRC20 tokens in parallel
-    const metadataResults = await Promise.all(
-      trc20Raw.map((t) => this.queryTrc20Metadata(t.contractAddr)),
-    );
-
-    for (let i = 0; i < trc20Raw.length; i++) {
-      const { contractAddr, balance } = trc20Raw[i];
-      const meta = metadataResults[i];
+    // Query symbol/name/decimals one token at a time — an account can hold
+    // many (airdropped) tokens, and a burst of calls gets rate-limited
+    let unknown = 0;
+    for (const { contractAddr, balance } of trc20Raw) {
+      const meta = await this.queryTrc20Metadata(contractAddr, addr);
+      if (meta.decimals === null) unknown++;
       trc20.push({
         contract_address: contractAddr,
         symbol: meta.symbol,
         name: meta.name,
         balance,
-        decimals: meta.decimals,
+        // null, not 0: a guessed 0 would misread the balance by many orders of magnitude
+        decimals: meta.decimals as number,
+        ...(meta.decimals === null ? { metadata_unavailable: true } : {}),
       });
     }
 
@@ -424,7 +891,17 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       trc10.push({ token_id: asset.key, name: asset.key, balance: String(asset.value) });
     }
 
-    return { address: addr, trc10, trc20 };
+    return {
+      address: addr,
+      trc10,
+      trc20,
+      ...(unknown > 0
+        ? {
+          note: `The decimals of ${unknown} token(s) could not be read (metadata_unavailable). Their balance is in ` +
+            'the smallest unit; query again before converting it.',
+        }
+        : {}),
+    };
   }
 
   /**
@@ -432,17 +909,18 @@ export class TronLinkOnChainCapability implements OnChainCapability {
    */
   private async queryTrc20Metadata(
     contractAddress: string,
-  ): Promise<{ symbol: string; name: string; decimals: number }> {
+    callerAddress: string,
+  ): Promise<{ symbol: string; name: string; decimals: number | null }> {
     const callConstant = async (functionSelector: string): Promise<string> => {
       try {
         const result = await this.tronGridPost('/wallet/triggerconstantcontract', {
-          owner_address: this.address,
+          owner_address: callerAddress,
           contract_address: contractAddress,
           function_selector: functionSelector,
           parameter: '',
           visible: true,
         });
-        return result.constant_result?.[0] ?? '';
+        return constantValue(result) ?? '';
       } catch {
         return '';
       }
@@ -457,40 +935,65 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     return {
       symbol: decodeAbiString(symbolHex),
       name: decodeAbiString(nameHex),
-      decimals: decimalsHex ? Number(BigInt('0x' + (decimalsHex.slice(-64) || '0'))) : 0,
+      decimals: /^[0-9a-fA-F]+$/.test(decimalsHex) ? Number(BigInt('0x' + decimalsHex.slice(-64))) : null,
     };
   }
 
   // ── 4. send ─────────────────────────────────────────────
 
   async send(params: ChainSendParams): Promise<ChainTxResult> {
-    await this.init();
     const tokenType = (params.token_type || 'TRX').toUpperCase();
+    assertTronAddress('to', params.to);
+    // Refused rather than dropped: a recipient that identifies payments by memo would not credit this one
+    if (params.memo) {
+      throw new Error('memo is not supported yet: the transfer was not sent. Send it without a memo.');
+    }
+    // token_type left out would send TRX: "1000000" meant as 1 USDT would be a million TRX
+    if (tokenType === 'TRX' && (params.contract_address || params.token_id)) {
+      throw new Error(
+        'contract_address / token_id given without token_type: nothing was sent. ' +
+        'Set token_type to "TRC20" (with contract_address) or "TRC10" (with token_id), or leave them out to send TRX.',
+      );
+    }
+    return this.oneAtATime(() => this.runSend(params, tokenType));
+  }
+
+  private async runSend(params: ChainSendParams, tokenType: string): Promise<ChainTxResult> {
+    await this.assertNoUnsettledTransactions();
 
     if (tokenType === 'TRX') {
-      return this.sendTrx(params.to, params.amount);
+      const amountSun = parseTrxAmount('amount', params.amount);
+      const owner = await this.wallet.getAddress();
+      await this.assertBalance(owner, undefined, BigInt(amountSun));
+      return this.sendTrx(owner, params.to, amountSun, params.amount);
     }
     if (tokenType === 'TRC10') {
-      if (!params.token_id) {
-        throw new Error('token_id is required for TRC10 transfers');
+      if (!params.token_id || !/^\d+$/.test(String(params.token_id))) {
+        throw new Error('token_id is required for TRC10 transfers (the numeric token ID)');
       }
-      return this.sendTrc10(params.to, params.amount, params.token_id);
+      // TRC10 amounts travel as a JSON number
+      const amount = parseTokenAmount('amount', params.amount, BigInt(Number.MAX_SAFE_INTEGER));
+      const owner = await this.wallet.getAddress();
+      return this.sendTrc10(owner, params.to, amount, String(params.token_id));
     }
     if (tokenType === 'TRC20') {
       if (!params.contract_address) {
         throw new Error('contract_address is required for TRC20 transfers');
       }
-      return this.sendTrc20(params.to, params.amount, params.contract_address);
+      assertTronAddress('contract_address', params.contract_address);
+      const amount = parseTokenAmount('amount', params.amount);
+      const owner = await this.wallet.getAddress();
+      await this.assertBalance(owner, params.contract_address, amount);
+      return this.sendTrc20(owner, params.to, amount, params.contract_address);
     }
 
     throw new Error(`Unsupported token_type: ${tokenType}`);
   }
 
-  private async sendTrx(to: string, amount: string | number): Promise<ChainTxResult> {
-    const amountSun = toSun(amount);
+  private async sendTrx(owner: string, to: string, amountSun: number, amount: string | number): Promise<ChainTxResult> {
 
     const unsignedTx = await this.tronGridPost('/wallet/createtransaction', {
-      owner_address: this.address,
+      owner_address: owner,
       to_address: to,
       amount: amountSun,
       visible: true,
@@ -509,12 +1012,13 @@ export class TronLinkOnChainCapability implements OnChainCapability {
   }
 
   private async sendTrc10(
+    owner: string,
     to: string,
-    amount: string | number,
+    amount: bigint,
     tokenId: string,
   ): Promise<ChainTxResult> {
     const unsignedTx = await this.tronGridPost('/wallet/transferasset', {
-      owner_address: this.address,
+      owner_address: owner,
       to_address: to,
       asset_name: tokenId,
       amount: Number(amount),
@@ -534,17 +1038,18 @@ export class TronLinkOnChainCapability implements OnChainCapability {
   }
 
   private async sendTrc20(
+    owner: string,
     to: string,
-    amount: string | number,
+    amount: bigint,
     contractAddress: string,
-  ): Promise<ChainTxResult> {
+  ): Promise<ChainTxResult & { status: BroadcastStatus }> {
     // Encode parameter for transfer(address,uint256):
     //   20-byte address left-padded to 32 bytes + uint256 amount
     const toHex20 = to20ByteHex(to);
     const parameter = padHex(toHex20, 32) + uint256Hex(amount);
 
     const triggerResult = await this.tronGridPost('/wallet/triggersmartcontract', {
-      owner_address: this.address,
+      owner_address: owner,
       contract_address: contractAddress,
       function_selector: 'transfer(address,uint256)',
       parameter,
@@ -555,7 +1060,7 @@ export class TronLinkOnChainCapability implements OnChainCapability {
 
     if (triggerResult.result?.code) {
       const msg = triggerResult.result.message
-        ? Buffer.from(triggerResult.result.message, 'hex').toString('utf8')
+        ? decodeNodeMessage(triggerResult.result.message)
         : 'triggersmartcontract failed';
       throw new Error(msg);
     }
@@ -565,75 +1070,237 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       throw new Error('No transaction returned from triggersmartcontract');
     }
 
-    const result = await this.signAndBroadcast(unsignedTx);
+    const transfer = { token: contractAddress, from: owner, to };
+    const result = await this.signAndBroadcast(unsignedTx, { transfer });
+    const received = result.status === 'confirmed' ? tokensMoved(result.logs, transfer) : amount;
+    if (received === 0n) throw new Error(noTransferMessage(result.txId, to));
+    // A token that keeps a fee moves less to the recipient than was sent
+    const receivedNote = received === amount ? '' : `; the recipient received ${received}`;
     return {
       success: result.success,
       tx_id: result.txId,
-      message: `Sent ${amount} TRC20(${contractAddress}) to ${to}`,
+      // "pending": broadcast, but not known yet to have executed — nor that anything was received
+      status: result.status,
+      message: result.status === 'pending'
+        ? `Broadcast a transfer of ${amount} TRC20(${contractAddress}) to ${to}${pendingNote(result)}`
+        : `Sent ${amount} TRC20(${contractAddress}) to ${to}${receivedNote}`,
     };
   }
 
   // ── 5. getTransaction ──────────────────────────────────
 
-  async getTransaction(txId: string): Promise<ChainTransactionInfo> {
+  async getTransaction(txId: string): Promise<ChainTransactionInfo & { found: boolean; note?: string; token_transfer?: Record<string, string> }> {
+    // The node answers a malformed id like one it has never seen: that must not read as "not on-chain"
+    if (!/^[0-9a-fA-F]{64}$/.test(txId)) {
+      throw new Error(`Invalid tx_id: ${JSON.stringify(txId)} is not a transaction hash (64 hex characters).`);
+    }
     const [tx, txInfo] = await Promise.all([
       this.tronGridPost('/wallet/gettransactionbyid', { value: txId }),
       this.tronGridPost('/wallet/gettransactioninfobyid', { value: txId }),
     ]);
 
+    // Both lookups answer {} for a transaction that is not on-chain
+    if (!tx?.txID && !txInfo?.id) {
+      return {
+        tx_id: txId,
+        found: false,
+        note: 'Not on-chain (yet). A transaction that was broadcast may still land until it expires: ' +
+          'do not send it again before then.',
+      };
+    }
+
     const contract = tx?.raw_data?.contract?.[0];
+    const tokenTransfer = await this.tokenTransferOf(contract, txInfo);
     return {
       tx_id: txId,
+      found: true,
       block_number: txInfo?.blockNumber,
       timestamp: txInfo?.blockTimeStamp,
       contract_type: contract?.type,
-      result: tx?.ret?.[0]?.contractRet,
+      result: tx?.ret?.[0]?.contractRet ?? txInfo?.receipt?.result,
       fee: txInfo?.fee,
+      ...tokenTransfer,
       raw: { ...tx, info: txInfo },
     };
   }
 
+  /**
+   * Whether `token` is a TRC721 contract, as it says through supportsInterface:
+   * what its transfers carry is an item's id, not an amount. TronGrid lists
+   * them as TRC20 transfers, and transferFrom() is called alike. Undefined
+   * when the node could not be asked (an error, a rate limit): not kept, so
+   * that the next call asks again.
+   */
+  private async isNft(token: string, caller: string): Promise<boolean | undefined> {
+    let nft = this.nftContracts.get(token);
+    if (nft === undefined) {
+      const result = await this.tronGridPost('/wallet/triggerconstantcontract', {
+        owner_address: caller,
+        contract_address: token,
+        function_selector: 'supportsInterface(bytes4)',
+        parameter: '80ac58cd'.padEnd(64, '0'), // ERC-721's interface id
+        visible: true,
+      }).catch(() => undefined);
+      // The node ran the call (result.result true) even when the contract
+      // reverts, as one without supportsInterface does: that is an answer
+      if (result?.result?.result !== true) return undefined;
+      const value = constantValue(result);
+      nft = value !== undefined && BigInt('0x' + value) === 1n;
+      this.nftContracts.set(token, nft);
+    }
+    return nft;
+  }
+
+  /**
+   * For a TRC20 transfer() or transferFrom(), what the recipient received: a
+   * call that succeeds does not mean the token moved (see tokensMoved). For a
+   * TRC721 transferFrom(), which item, and whether it moved.
+   */
+  private async tokenTransferOf(contract: any, txInfo: any): Promise<{ token_transfer?: Record<string, string>; note?: string }> {
+    const value = contract?.parameter?.value;
+    const data = String(value?.data ?? '');
+    const hexAddress = /^41[0-9a-f]{40}$/i;
+    if (contract?.type !== 'TriggerSmartContract' || !hexAddress.test(String(value.contract_address)) ||
+      !hexAddress.test(String(value.owner_address))) return {};
+    // transfer(to, amount) moves the caller's tokens; transferFrom(from, to, amount) another account's
+    const word = (n: number) => data.slice(8 + 64 * n, 8 + 64 * (n + 1));
+    const fromCaller = /^a9059cbb[0-9a-f]{128}/i.test(data);
+    if (!fromCaller && !/^23b872dd[0-9a-f]{192}/i.test(data)) return {};
+    const args = fromCaller ? ['41' + value.owner_address.slice(2), word(0), word(1)] : [word(0), word(1), word(2)];
+    const transfer = {
+      token: hexToAddress(value.contract_address),
+      from: hexToAddress('41' + args[0].slice(-40)),
+      to: hexToAddress('41' + args[1].slice(-40)),
+    };
+    const amount = BigInt('0x' + args[2]);
+    const logs: any[] = Array.isArray(txInfo?.log) ? txInfo.log : [];
+    const succeeded = txInfo?.result !== 'FAILED' && (!txInfo?.receipt?.result || txInfo.receipt.result === 'SUCCESS');
+    const tokenTransfers = logs.filter((log) => log.address?.toLowerCase() === to20ByteHex(transfer.token) && log.topics?.[0] === TRANSFER_EVENT);
+    // A TRC721 Transfer event carries the item's id as a fourth topic; some
+    // TRC721 contracts do not answer supportsInterface
+    const nft = !fromCaller && (tokenTransfers.some((log) => log.topics.length === 4) || (await this.isNft(transfer.token, transfer.from)));
+    if (nft) {
+      const item = { ...transfer, token_id: String(amount) };
+      if (!txInfo?.id) return { token_transfer: item };
+      const moved = tokenTransfers.some((log) => log.topics.length === 4 && log.topics[1]?.slice(-40) === to20ByteHex(transfer.from) &&
+        log.topics[2]?.slice(-40) === to20ByteHex(transfer.to) && /^[0-9a-f]{64}$/i.test(log.topics[3]) && BigInt('0x' + log.topics[3]) === amount);
+      return {
+        token_transfer: { ...item, transferred: String(moved) },
+        ...(!succeeded || moved ? {} : { note: `The call succeeded, but the token recorded no transfer of item ${amount} to ${transfer.to}: nothing was received.` }),
+      };
+    }
+    const unchecked = nft === undefined
+      ? { note: `Could not check whether ${transfer.token} is an NFT: "amount" may be an item id. Ask again to know.` }
+      : {};
+    if (!txInfo?.id) return { token_transfer: { ...transfer, amount: String(amount) }, ...unchecked };
+    const received = tokensMoved(logs, transfer);
+    return {
+      token_transfer: { ...transfer, amount: String(amount), received: String(received) },
+      ...(!succeeded || received === amount ? unchecked : {
+        note: received === 0n
+          ? `The call succeeded, but the token recorded no transfer to ${transfer.to}: nothing was received.`
+          : `The recipient received ${received} of the ${amount} sent: the token kept the rest.`,
+      }),
+    };
+  }
+
+  /** The latest block's time (ms): the chain's "now". */
+  private async latestBlockTime(): Promise<number> {
+    const timeOf = (block: any) => Number(block?.block_header?.raw_data?.timestamp);
+    // The header alone; a node without that call gives the whole block
+    let time = timeOf(await this.tronGridPost('/wallet/getblock', { detail: false }).catch(() => undefined));
+    if (!(time > 0)) time = timeOf(await this.tronGridPost('/wallet/getnowblock', {}));
+    if (!(time > 0)) throw new Error('Could not read the latest block\'s time from the node: staking info not given');
+    return time;
+  }
+
   // ── 6. getHistory ──────────────────────────────────────
 
-  async getHistory(params: ChainHistoryParams): Promise<ChainTransactionList> {
-    await this.init();
-    const addr = this.resolveAddress(params.address);
+  async getHistory(params: ChainHistoryParams): Promise<ChainTransactionList & { trc20_transfers: unknown[] }> {
+    if (params.address !== undefined) assertTronAddress('address', params.address);
+    const addr = params.address || (await this.wallet.getAddress());
     const limit = params.limit ?? 20;
+    assertPositiveInteger('limit', limit, 200);
 
-    const queryParts: string[] = [`limit=${limit}`];
-    if (params.fingerprint) queryParts.push(`fingerprint=${params.fingerprint}`);
-    if (params.only_to) queryParts.push('only_to=true');
-    if (params.only_from) queryParts.push('only_from=true');
+    // TronGrid lists TRC20 transfers apart from the account's transactions, each
+    // list with its own cursor; the fingerprint returned carries both
+    // (null: that list has no more pages). A plain TronGrid fingerprint pages
+    // the transactions only.
+    let cursors: { tx: string | null; trc20: string | null } = { tx: null, trc20: null };
+    if (params.fingerprint?.startsWith(HISTORY_CURSOR)) {
+      try {
+        cursors = JSON.parse(Buffer.from(params.fingerprint.slice(HISTORY_CURSOR.length), 'base64url').toString('utf8'));
+        const valid = (cursor: unknown) => cursor === null || (typeof cursor === 'string' && cursor !== '');
+        if (!valid(cursors?.tx) || !valid(cursors?.trc20)) throw new Error('not a cursor');
+      } catch {
+        throw new Error(`Invalid fingerprint: ${JSON.stringify(params.fingerprint)} is not one this tool returned.`);
+      }
+    } else if (params.fingerprint) {
+      cursors = { tx: params.fingerprint, trc20: null };
+    }
+    const firstPage = !params.fingerprint;
 
-    const qs = queryParts.join('&');
-    const data = await this.tronGridGet(`/v1/accounts/${addr}/transactions?${qs}`);
+    const page = async (path: string, cursor: string | null) => {
+      if (!firstPage && cursor === null) return { items: [], next: null };
+      const query = [`limit=${limit}`];
+      if (cursor) query.push(`fingerprint=${encodeURIComponent(cursor)}`);
+      if (params.only_to) query.push('only_to=true');
+      if (params.only_from) query.push('only_from=true');
+      const data = await this.tronGridGet(`/v1/accounts/${addr}/${path}?${query.join('&')}`);
+      return { items: data.data ?? [], next: (data.meta?.fingerprint as string | undefined) ?? null };
+    };
+    const [transactions, trc20] = await Promise.all([page('transactions', cursors.tx), page('transactions/trc20', cursors.trc20)]);
+    // The list also holds approvals, which move no tokens, and TRC721
+    // transfers, whose "value" is the item's id: given as token_id instead
+    const transfers = trc20.items.filter((item: { type?: string }) => item.type !== 'Approval');
+    const nfts = new Map<string, boolean | undefined>();
+    for (const token of new Set<string>(transfers.map((item: any) => item.token_info?.address).filter(Boolean))) {
+      nfts.set(token, await this.isNft(token, addr)); // one at a time: a keyless TronGrid's rate limit
+    }
 
+    const next = { tx: transactions.next, trc20: trc20.next };
     return {
       address: addr,
-      transactions: data.data ?? [],
-      fingerprint: data.meta?.fingerprint ?? undefined,
+      transactions: transactions.items,
+      trc20_transfers: transfers.map((item: any) => {
+        const nft = nfts.get(item.token_info?.address);
+        if (nft === undefined && item.token_info?.address) {
+          return { ...item, note: 'Could not check whether this token is an NFT: "value" may be an item id rather than an amount. Ask again to know' };
+        }
+        if (!nft) return item;
+        const { value, ...rest } = item;
+        return { ...rest, token_id: value };
+      }),
+      fingerprint: next.tx === null && next.trc20 === null
+        ? undefined
+        : HISTORY_CURSOR + Buffer.from(JSON.stringify(next)).toString('base64url'),
     };
   }
 
   // ── 7. stake ───────────────────────────────────────────
 
   async stake(params: ChainStakeParams): Promise<ChainTxResult> {
-    await this.init();
-    const amountSun = toSun(params.amount_trx);
+    const amountSun = parseTrxAmount('amount_trx', params.amount_trx);
+    const owner = await this.wallet.getAddress();
     const resource = params.resource || 'BANDWIDTH';
+    return this.oneAtATime(() => this.runStake(params, amountSun, owner, resource));
+  }
+
+  private async runStake(params: ChainStakeParams, amountSun: number, owner: string, resource: string): Promise<ChainTxResult> {
+    await this.assertNoUnsettledTransactions();
 
     let unsignedTx: Record<string, unknown>;
 
     if (params.action === 'freeze') {
       unsignedTx = await this.tronGridPost('/wallet/freezebalancev2', {
-        owner_address: this.address,
+        owner_address: owner,
         frozen_balance: amountSun,
         resource,
         visible: true,
       });
     } else if (params.action === 'unfreeze') {
       unsignedTx = await this.tronGridPost('/wallet/unfreezebalancev2', {
-        owner_address: this.address,
+        owner_address: owner,
         unfreeze_balance: amountSun,
         resource,
         visible: true,
@@ -657,34 +1324,59 @@ export class TronLinkOnChainCapability implements OnChainCapability {
   // ── 8. resource ────────────────────────────────────────
 
   async resource(params: ChainResourceParams): Promise<ChainResourceResult> {
-    await this.init();
+    let amountSun = 0;
+    if (params.action !== 'query') {
+      if (!params.receiver) {
+        throw new Error('receiver is required for delegate/undelegate');
+      }
+      assertTronAddress('receiver', params.receiver);
+      if (params.amount_trx === undefined) {
+        throw new Error('amount_trx is required for delegate/undelegate');
+      }
+      amountSun = parseTrxAmount('amount_trx', params.amount_trx);
+    }
+    const owner = await this.wallet.getAddress();
     const resource = params.resource || 'BANDWIDTH';
 
     if (params.action === 'query') {
-      const data = await this.tronGridPost('/wallet/getdelegatedresourcev2', {
-        fromAddress: this.address,
+      // getdelegatedresourcev2 only answers for one from → to pair, so list
+      // the receivers first and query each of them — one at a time, which
+      // stays within a keyless TronGrid's rate limit.
+      const index = await this.tronGridPost('/wallet/getdelegatedresourceaccountindexv2', {
+        value: owner,
         visible: true,
       });
+      const receivers: string[] = index.toAccounts ?? [];
+      const pairs = [];
+      for (const to of receivers) {
+        pairs.push(await this.tronGridPost('/wallet/getdelegatedresourcev2', {
+          fromAddress: owner,
+          toAddress: to,
+          visible: true,
+        }));
+      }
+      let delegations = pairs.flatMap((pair) => pair.delegatedResource ?? []);
+      if (params.resource) {
+        const field = params.resource === 'ENERGY' ? 'frozen_balance_for_energy' : 'frozen_balance_for_bandwidth';
+        delegations = delegations.filter((d: Record<string, number>) => (d[field] ?? 0) > 0);
+      }
       return {
         success: true,
-        delegations: data.delegatedResource ?? [],
-        message: `Queried delegations for ${this.address}`,
+        delegations,
+        message: `Queried delegations for ${owner}`,
       };
     }
+    return this.oneAtATime(() => this.runResource(params, amountSun, owner, resource));
+  }
 
-    if (!params.receiver) {
-      throw new Error('receiver is required for delegate/undelegate');
-    }
-    if (params.amount_trx === undefined) {
-      throw new Error('amount_trx is required for delegate/undelegate');
-    }
+  private async runResource(params: ChainResourceParams, amountSun: number, owner: string, resource: string): Promise<ChainResourceResult> {
+    await this.assertNoUnsettledTransactions();
 
-    const amountSun = toSun(params.amount_trx);
     let unsignedTx: Record<string, unknown>;
 
     if (params.action === 'delegate') {
       const body: Record<string, unknown> = {
-        owner_address: this.address,
+        owner_address: owner,
         receiver_address: params.receiver,
         balance: amountSun,
         resource,
@@ -694,7 +1386,7 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       unsignedTx = await this.tronGridPost('/wallet/delegateresource', body);
     } else if (params.action === 'undelegate') {
       unsignedTx = await this.tronGridPost('/wallet/undelegateresource', {
-        owner_address: this.address,
+        owner_address: owner,
         receiver_address: params.receiver,
         balance: amountSun,
         resource,
@@ -712,39 +1404,69 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     return {
       success: result.success,
       tx_id: result.txId,
-      message: `${params.action} ${params.amount_trx} TRX ${resource} to ${params.receiver}`,
+      message: `${params.action} ${params.amount_trx} TRX ${resource} ${params.action === 'undelegate' ? 'from' : 'to'} ${params.receiver}`,
     };
   }
 
   // ── 9. swap (Router API + V2 fallback) ─────────────────
 
   async swap(params: ChainSwapParams): Promise<ChainSwapResult> {
-    await this.init();
-    const slippage = params.slippage ?? 0.5; // 0.5% default
-    const amountIn = BigInt(params.amount);
-    const isTrxIn = params.from_token.toUpperCase() === 'TRX';
-    const isTrxOut = params.to_token.toUpperCase() === 'TRX';
+    return params.action === 'execute' ? this.oneAtATime(() => this.runSwap(params)) : this.runSwap(params);
+  }
+
+  /**
+   * Run a value-moving call after any that is already under way, from its
+   * check for unsettled transactions to its outcome. Confirming in TronLink
+   * can take minutes; a second call running alongside would have checked the
+   * balance, the allowance and the earlier transactions before the first one
+   * changed them — two swaps could each approve and one use up the other's
+   * allowance, two transfers could both be sent on a balance that covers one.
+   */
+  private oneAtATime<T>(call: () => Promise<T>): Promise<T> {
+    const start = () => {
+      if (isRequestCancelled()) {
+        throw new Error('The request was cancelled while it waited for an earlier transaction to finish: nothing was sent.');
+      }
+      return call();
+    };
+    const run = this.queue.then(start, start);
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  private async runSwap(params: ChainSwapParams): Promise<ChainSwapResult & { status?: BroadcastStatus }> {
+    const slippage = this.resolveSlippage(params.slippage);
+    const { amountIn, isTrxIn, isTrxOut } = validateSwapTokens(params);
+    this.assertSwapNetwork();
 
     // Resolve token addresses for Router API
     const fromTokenAddr = isTrxIn ? this.swapConstants.trxAddress : params.from_token;
     const toTokenAddr = isTrxOut ? this.swapConstants.trxAddress : params.to_token;
 
-    // Use Router API for estimate (finds optimal route across V2/V3/V4 pools)
+    // Swaps execute on the V2 router, so quote only routes made of V2 pools —
+    // a quote from other pools could not be met there and the swap would revert
     const routeResp = await fetchRouterAPI(
       this.swapConstants.routerApiUrl,
       fromTokenAddr,
       toTokenAddr,
       String(amountIn),
+      V2_POOL_TYPES,
     );
-
-    if (!routeResp.data || routeResp.data.length === 0) {
+    const best = bestRouteWhere(
+      routeResp.data ?? [],
+      (versions) => versions.every((v) => v === 'v2'),
+      { from: fromTokenAddr, to: toTokenAddr, amountIn },
+      this.swapConstants.trxAddress,
+      this.getWtrxAddress(),
+    );
+    if (!best) {
       throw new Error(
-        `No swap route found for ${params.from_token} → ${params.to_token} (amount: ${params.amount}). ` +
-        `No liquidity pool exists for this pair on ${detectNetwork(this.config.tronGridUrl)}.`,
+        `No SunSwap V2 route found for ${params.from_token} → ${params.to_token} (amount: ${params.amount}) ` +
+        `on ${detectNetwork(this.config.network ?? this.config.tronGridUrl)}. If a V3 pool exists for this pair, try chain_swap_v3.`,
       );
     }
 
-    const bestRoute = routeResp.data[0];
+    const { route: bestRoute, path } = best;
     const expectedOutRaw = bestRoute.amountOutRaw;
 
     if (params.action === 'estimate') {
@@ -757,115 +1479,47 @@ export class TronLinkOnChainCapability implements OnChainCapability {
         success: true,
         message: `Route: ${bestRoute.symbols.join(' → ')} via ${bestRoute.poolVersions.join('+')}` +
           `, expected: ${bestRoute.amountOut}` +
-          (bestRoute.impact ? `, price impact: ${bestRoute.impact}%` : ''),
+          (impactPercent(bestRoute.impact) ? `, price impact: ${impactPercent(bestRoute.impact)}` : ''),
       };
     }
 
+    // Only now the wallet: an estimate needs no connection to TronLink
+    const owner = await this.wallet.getAddress();
+    await this.assertNoUnsettledTransactions();
+    await this.assertBalance(owner, isTrxIn ? undefined : params.from_token, amountIn);
+
     // Execute swap via V2 router
     const routerAddress = this.config.sunswapRouter || this.swapConstants.v2Router;
-    const minOutBig = BigInt(expectedOutRaw) - (BigInt(expectedOutRaw) * BigInt(Math.round(slippage * 10))) / BigInt(1000);
+    const minOutBig = minAmountOut(expectedOutRaw, slippage);
     const deadline = Math.floor(Date.now() / 1000) + 1200;
+    const pathHex = uint256Hex(path.length) + path.map((p) => padHex(to20ByteHex(p), 32)).join('');
 
-    // Build multi-hop V2 path from Router API tokens, replacing TRX with WTRX
-    const path = bestRoute.tokens.map((t) =>
-      t === this.swapConstants.trxAddress ? this.getWtrxAddress() : t,
-    );
-
-    let unsignedTx: Record<string, unknown>;
-
+    let functionSelector: string;
+    let parameter: string;
     if (isTrxIn) {
-      const parameter =
-        uint256Hex(minOutBig) +
-        uint256Hex(128) +
-        padHex(to20ByteHex(this.address), 32) +
-        uint256Hex(deadline) +
-        uint256Hex(path.length) +
-        path.map((p) => padHex(to20ByteHex(p), 32)).join('');
-
-      const triggerResult = await this.tronGridPost('/wallet/triggersmartcontract', {
-        owner_address: this.address,
-        contract_address: routerAddress,
-        function_selector: 'swapExactETHForTokens(uint256,address[],address,uint256)',
-        parameter,
-        fee_limit: 150_000_000,
-        call_value: Number(amountIn),
-        visible: true,
-      });
-
-      if (triggerResult.result?.code) {
-        const msg = triggerResult.result.message
-          ? Buffer.from(triggerResult.result.message, 'hex').toString('utf8')
-          : 'swap failed';
-        throw new Error(msg);
-      }
-      unsignedTx = triggerResult.transaction;
-    } else if (isTrxOut) {
-      // Approve token to V2 router first
-      await this.ensureTokenAllowance(params.from_token, routerAddress, amountIn);
-
-      const parameter =
-        uint256Hex(amountIn) +
-        uint256Hex(minOutBig) +
-        uint256Hex(160) +
-        padHex(to20ByteHex(this.address), 32) +
-        uint256Hex(deadline) +
-        uint256Hex(path.length) +
-        path.map((p) => padHex(to20ByteHex(p), 32)).join('');
-
-      const triggerResult = await this.tronGridPost('/wallet/triggersmartcontract', {
-        owner_address: this.address,
-        contract_address: routerAddress,
-        function_selector: 'swapExactTokensForETH(uint256,uint256,address[],address,uint256)',
-        parameter,
-        fee_limit: 150_000_000,
-        call_value: 0,
-        visible: true,
-      });
-
-      if (triggerResult.result?.code) {
-        const msg = triggerResult.result.message
-          ? Buffer.from(triggerResult.result.message, 'hex').toString('utf8')
-          : 'swap failed';
-        throw new Error(msg);
-      }
-      unsignedTx = triggerResult.transaction;
+      functionSelector = 'swapExactETHForTokens(uint256,address[],address,uint256)';
+      parameter = uint256Hex(minOutBig) + uint256Hex(128) + padHex(to20ByteHex(owner), 32) + uint256Hex(deadline) + pathHex;
     } else {
-      // Token → Token: approve first
-      await this.ensureTokenAllowance(params.from_token, routerAddress, amountIn);
+      functionSelector = isTrxOut
+        ? 'swapExactTokensForETH(uint256,uint256,address[],address,uint256)'
+        : 'swapExactTokensForTokens(uint256,uint256,address[],address,uint256)';
+      parameter = uint256Hex(amountIn) + uint256Hex(minOutBig) + uint256Hex(160) +
+        padHex(to20ByteHex(owner), 32) + uint256Hex(deadline) + pathHex;
+    }
 
-      const parameter =
-        uint256Hex(amountIn) +
-        uint256Hex(minOutBig) +
-        uint256Hex(160) +
-        padHex(to20ByteHex(this.address), 32) +
-        uint256Hex(deadline) +
-        uint256Hex(path.length) +
-        path.map((p) => padHex(to20ByteHex(p), 32)).join('');
+    const approvalTxId = isTrxIn
+      ? undefined
+      : await this.ensureTokenAllowance(owner, params.from_token, routerAddress, amountIn);
 
-      const triggerResult = await this.tronGridPost('/wallet/triggersmartcontract', {
-        owner_address: this.address,
-        contract_address: routerAddress,
-        function_selector: 'swapExactTokensForTokens(uint256,uint256,address[],address,uint256)',
-        parameter,
-        fee_limit: 150_000_000,
-        call_value: 0,
-        visible: true,
+    const result = await this.afterApproval(approvalTxId, async () => {
+      const unsignedTx = await this.buildContractCall(owner, routerAddress, functionSelector, parameter, {
+        callValue: isTrxIn ? Number(amountIn) : 0,
+        feeLimit: 150_000_000,
+        failure: 'swap failed',
+        noTransaction: 'No transaction returned from swap trigger',
       });
-
-      if (triggerResult.result?.code) {
-        const msg = triggerResult.result.message
-          ? Buffer.from(triggerResult.result.message, 'hex').toString('utf8')
-          : 'swap failed';
-        throw new Error(msg);
-      }
-      unsignedTx = triggerResult.transaction;
-    }
-
-    if (!unsignedTx) {
-      throw new Error('No transaction returned from swap trigger');
-    }
-
-    const result = await this.signAndBroadcast(unsignedTx);
+      return this.signAndBroadcast(unsignedTx);
+    });
     return {
       action: 'execute',
       from_token: params.from_token,
@@ -874,41 +1528,192 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       expected_out: expectedOutRaw,
       tx_id: result.txId,
       success: true,
-      message: `Route: ${bestRoute.symbols.join(' → ')} via ${bestRoute.poolVersions.join('+')}`,
+      status: result.status,
+      message: `Route: ${bestRoute.symbols.join(' → ')} via ${bestRoute.poolVersions.join('+')}${pendingNote(result)}`,
     };
   }
 
-  private async ensureTokenAllowance(
-    tokenAddress: string,
-    spender: string,
-    requiredAmount: bigint,
-  ): Promise<void> {
-    // Check current allowance
-    const allowanceParam =
-      padHex(to20ByteHex(this.address), 32) +
-      padHex(to20ByteHex(spender), 32);
+  /**
+   * Refuse to start a transaction while one sent earlier has no known
+   * outcome: if it still lands, it changes the balance or allowance the new
+   * one is about to check, and a retried transfer would be sent twice. It is
+   * settled once it is found on-chain — this call is then refused once more,
+   * with its outcome, since a retry of it would repeat it — or once the chain
+   * is past its expiration without it (the chain's time, not this machine's),
+   * when sending it again is safe. A failed lookup settles nothing.
+   *
+   * A swap's token approval is no transfer a retry could repeat: once it is
+   * on-chain, the retried swap finds the allowance and goes ahead.
+   */
+  private async assertNoUnsettledTransactions(): Promise<void> {
+    for (const [txId, entry] of this.unsettled) {
+      const { expiration, approval, transfer } = entry;
+      let info: any;
+      let block: any;
+      try {
+        info = await this.tronGridPost('/wallet/gettransactioninfobyid', { value: txId });
+        if (!info?.id) {
+          // The latest block's header only (getnowblock would return all its transactions)
+          block = await this.tronGridPost('/wallet/getblock', { detail: false }).catch(() => undefined);
+          // A node without getblock: the whole latest block, or this would never count as expired
+          if (typeof block?.block_header?.raw_data?.timestamp !== 'number') {
+            block = await this.tronGridPost('/wallet/getnowblock', {});
+          }
+        }
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(`Could not check transaction ${txId}, sent earlier without a known outcome, so this transaction was not started: ${detail}`);
+      }
+      if (info?.id) {
+        this.unsettled.delete(txId);
+        if (approval) continue;
+        const failed = info.result === 'FAILED' || (info.receipt?.result && info.receipt.result !== 'SUCCESS');
+        // Judged as when the result comes at once: a refused transfer is no transfer
+        const moved = transfer && tokensMoved(Array.isArray(info.log) ? info.log : [], transfer);
+        const refused = !failed && moved === 0n;
+        // A client that cancels this call never sees the refusal, so the next call must get it
+        if (!failed) onRequestCancelled(() => this.unsettled.set(txId, entry));
+        const landed = `Transaction ${txId}, sent earlier without a known outcome, is now on-chain in block ${info.blockNumber}`;
+        throw new Error(
+          failed
+            ? `${landed}, but its contract call failed, so it did not happen. This transaction was not started; call again to send it.`
+            : refused
+              ? `${landed}, but the token recorded no transfer to ${transfer?.to}: it may have refused it without failing the call. ` +
+                'This transaction was not started. Check the balances before sending again.'
+              : `${landed}${transfer ? ` (the recipient received ${moved})` : ''}. This transaction was not started: if it repeats that one, it already happened — do not send it again. ` +
+              'Otherwise call again to send it.',
+        );
+      }
+      const chainTime = block?.block_header?.raw_data?.timestamp;
+      // A minute's margin: the two lookups may reach nodes a few blocks apart
+      if (typeof chainTime === 'number' && chainTime > expiration + EXPIRY_MARGIN_MS) {
+        // One empty answer may come from a node that lags: ask the other lookup too before forgetting it
+        let seen: any;
+        try {
+          seen = await this.tronGridPost('/wallet/gettransactionbyid', { value: txId });
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new Error(`Could not check transaction ${txId}, sent earlier without a known outcome, so this transaction was not started: ${detail}`);
+        }
+        if (!seen?.txID) {
+          // Expired without landing: it never happened, so sending it again is safe
+          this.unsettled.delete(txId);
+          continue;
+        }
+      }
+      const validUntil = Number.isFinite(expiration) ? ` (it stays valid until ${new Date(expiration).toISOString()})` : '';
+      throw new Error(
+        approval
+          ? `Token approval ${txId}, sent earlier for a swap, has no outcome yet${validUntil}. It changes the allowance ` +
+            'a swap relies on, so this transaction was not started. Retry once the approval is on-chain or has expired.'
+          : `Transaction ${txId}, sent earlier, has no outcome yet${validUntil}. It may still land, so this transaction ` +
+            'was not started. Look it up by txID: once it is on-chain, do not send it again; if it expires without ' +
+            'landing, it did not happen and can be sent again.',
+      );
+    }
+  }
 
-    const allowanceResult = await this.tronGridPost('/wallet/triggerconstantcontract', {
-      owner_address: this.address,
-      contract_address: tokenAddress,
-      function_selector: 'allowance(address,address)',
-      parameter: allowanceParam,
+  /**
+   * Refuse a transfer or swap the account cannot fund, before it is signed.
+   * `amount` is in the smallest unit of `token` (a TRC20 contract), or SUN for TRX.
+   */
+  private async assertBalance(owner: string, token: string | undefined, amount: bigint): Promise<void> {
+    let balance: bigint;
+    if (!token) {
+      const account = await this.tronGridPost('/wallet/getaccount', { address: owner, visible: true });
+      balance = BigInt(account.balance ?? 0);
+    } else {
+      const result = await this.tronGridPost('/wallet/triggerconstantcontract', {
+        owner_address: owner,
+        contract_address: token,
+        function_selector: 'balanceOf(address)',
+        parameter: padHex(to20ByteHex(owner), 32),
+        visible: true,
+      });
+      const value = constantValue(result);
+      if (value === undefined) throw new Error(`Could not read the balance of ${token}: balanceOf() failed.`);
+      balance = BigInt('0x' + value);
+    }
+    if (balance < amount) {
+      throw new Error(
+        `Insufficient balance: have ${balance}, need ${amount} (smallest unit of ${token ?? 'TRX, i.e. SUN'}).`,
+      );
+    }
+  }
+
+  /**
+   * Run the steps of a swap that follow its token approval. If one fails, say
+   * that the approval is already on-chain and is not rolled back — and that
+   * the swap did not happen, unless its outcome is still unknown.
+   */
+  private async afterApproval<T>(approvalTxId: string | undefined, steps: () => Promise<T>): Promise<T> {
+    try {
+      return await steps();
+    } catch (err) {
+      if (!approvalTxId) throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const unknown = err instanceof OutcomeUnknownError;
+      const note = `${msg} Note: the token approval (tx ${approvalTxId}) was already broadcast and remains in effect` +
+        `${unknown ? '' : '; the swap itself was not executed'}.`;
+      throw unknown ? new OutcomeUnknownError(note) : new Error(note);
+    }
+  }
+
+  /** Build an unsigned contract call, turning the node's refusal into an error. */
+  private async buildContractCall(
+    owner: string,
+    contractAddress: string,
+    functionSelector: string,
+    parameter: string,
+    options: { callValue: number; feeLimit: number; failure: string; noTransaction: string },
+  ): Promise<Record<string, unknown>> {
+    const triggerResult = await this.tronGridPost('/wallet/triggersmartcontract', {
+      owner_address: owner,
+      contract_address: contractAddress,
+      function_selector: functionSelector,
+      parameter,
+      fee_limit: options.feeLimit,
+      call_value: options.callValue,
       visible: true,
     });
 
-    const allowanceHex = allowanceResult.constant_result?.[0] ?? '0';
-    const currentAllowance = BigInt('0x' + (allowanceHex || '0'));
+    if (triggerResult.result?.code) {
+      throw new Error(triggerResult.result.message ? decodeNodeMessage(triggerResult.result.message) : options.failure);
+    }
+    if (!triggerResult.transaction) throw new Error(options.noTransaction);
+    return triggerResult.transaction;
+  }
 
-    if (currentAllowance >= requiredAmount) return;
+  /** Approve the spender if the current allowance is too low. Returns the approval txId, if one was sent. */
+  private async ensureTokenAllowance(
+    owner: string,
+    tokenAddress: string,
+    spender: string,
+    requiredAmount: bigint,
+  ): Promise<string | undefined> {
+    const readAllowance = async () => {
+      const allowanceResult = await this.tronGridPost('/wallet/triggerconstantcontract', {
+        owner_address: owner,
+        contract_address: tokenAddress,
+        function_selector: 'allowance(address,address)',
+        parameter: padHex(to20ByteHex(owner), 32) + padHex(to20ByteHex(spender), 32),
+        visible: true,
+      });
+      const allowanceHex = constantValue(allowanceResult);
+      if (allowanceHex === undefined) throw new Error(`Could not read the allowance of ${tokenAddress}: allowance() failed.`);
+      return BigInt('0x' + allowanceHex);
+    };
 
-    // Approve max uint256
-    const maxUint256 = BigInt('0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff');
+    if ((await readAllowance()) >= requiredAmount) return undefined;
+
+    // Approve only what this swap spends: an unlimited allowance would let the
+    // router move the rest of the user's tokens later
     const approveParam =
       padHex(to20ByteHex(spender), 32) +
-      uint256Hex(maxUint256);
+      uint256Hex(requiredAmount);
 
     const triggerResult = await this.tronGridPost('/wallet/triggersmartcontract', {
-      owner_address: this.address,
+      owner_address: owner,
       contract_address: tokenAddress,
       function_selector: 'approve(address,uint256)',
       parameter: approveParam,
@@ -919,7 +1724,7 @@ export class TronLinkOnChainCapability implements OnChainCapability {
 
     if (triggerResult.result?.code) {
       const msg = triggerResult.result.message
-        ? Buffer.from(triggerResult.result.message, 'hex').toString('utf8')
+        ? decodeNodeMessage(triggerResult.result.message)
         : 'approve failed';
       throw new Error(`Token approval failed: ${msg}`);
     }
@@ -927,33 +1732,76 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     const unsignedTx = triggerResult.transaction;
     if (!unsignedTx) throw new Error('No transaction returned from approve');
 
-    await this.signAndBroadcast(unsignedTx);
-    // Wait for approval to be confirmed
-    await new Promise((resolve) => setTimeout(resolve, 3000));
-  }
-
-  private buildSwapPath(fromToken: string, toToken: string): string[] {
-    const resolvedFrom = fromToken.toUpperCase() === 'TRX' ? this.getWtrxAddress() : fromToken;
-    const resolvedTo = toToken.toUpperCase() === 'TRX' ? this.getWtrxAddress() : toToken;
-    return [resolvedFrom, resolvedTo];
+    let approval: BroadcastOutcome;
+    try {
+      approval = await this.signAndBroadcast(unsignedTx, { approval: true });
+    } catch (err) {
+      const msg = `Token approval: ${err instanceof Error ? err.message : String(err)} — the swap was not sent.`;
+      throw err instanceof OutcomeUnknownError ? new OutcomeUnknownError(msg) : new Error(msg);
+    }
+    if (approval.status === 'pending') {
+      throw new Error(
+        `Token approval ${approval.txId} was broadcast but is not confirmed yet, so the swap was not sent. ` +
+        'Retry the swap once the approval is on-chain.',
+      );
+    }
+    // A token can leave the allowance as it was without failing the call: the
+    // swap would then revert, and cost its fee
+    const readBack = () => readAllowance().catch((err) => {
+      throw new Error(`Token approval ${approval.txId} was confirmed, but the allowance could not be read back, so the swap was not sent: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    let approved = await readBack();
+    if (approved < requiredAmount) {
+      // Once more, a block later: this read may have reached a node that is a block behind
+      await new Promise((resolve) => setTimeout(resolve, BROADCAST_LOOKUP_INTERVAL_MS));
+      approved = await readBack();
+    }
+    if (approved < requiredAmount) {
+      throw new Error(
+        `Token approval ${approval.txId} was confirmed, but the allowance is still ${approved}, below the ${requiredAmount} this swap needs: ` +
+        'the token did not accept the approval. The swap was not sent.',
+      );
+    }
+    return approval.txId;
   }
 
   // ── 10. setupMultisig ──────────────────────────────────
 
   async setupMultisig(params: ChainSetupMultisigParams): Promise<ChainTxResult> {
-    await this.init();
+    const cosigners = params.cosigner_addresses;
+    // A permission holds at most 5 keys: this account plus up to 4 co-signers
+    if (!Array.isArray(cosigners) || cosigners.length === 0 || cosigners.length > 4) {
+      throw new Error('cosigner_addresses must list 1 to 4 co-signer addresses.');
+    }
+    cosigners.forEach((addr, i) => assertTronAddress(`cosigner_addresses[${i}]`, addr));
+    assertPositiveInteger('threshold', params.threshold, cosigners.length + 1);
+    const owner = await this.wallet.getAddress();
+
+    const distinct = new Set([owner, ...cosigners].map((addr) => to20ByteHex(addr)));
+    if (distinct.size !== cosigners.length + 1) {
+      throw new Error('cosigner_addresses must be distinct and must not include this account.');
+    }
     const keys = [
-      { address: this.address, weight: 1 },
+      { address: owner, weight: 1 },
       ...params.cosigner_addresses.map((addr) => ({ address: addr, weight: 1 })),
     ];
+    return this.oneAtATime(() => this.runSetupMultisig(params, owner, keys));
+  }
+
+  private async runSetupMultisig(
+    params: ChainSetupMultisigParams,
+    owner: string,
+    keys: Array<{ address: string; weight: number }>,
+  ): Promise<ChainTxResult> {
+    await this.assertNoUnsettledTransactions();
 
     const unsignedTx = await this.tronGridPost('/wallet/accountpermissionupdate', {
-      owner_address: this.address,
+      owner_address: owner,
       owner: {
         type: 0,
         permission_name: 'owner',
         threshold: 1,
-        keys: [{ address: this.address, weight: 1 }],
+        keys: [{ address: owner, weight: 1 }],
       },
       actives: [
         {
@@ -961,7 +1809,8 @@ export class TronLinkOnChainCapability implements OnChainCapability {
           permission_name: params.permission_name || 'active0',
           threshold: params.threshold,
           operations:
-            '7fff1fc0033e0000000000000000000000000000000000000000000000000000',
+            // the usual operations plus Stake 2.0 (contract types 54–59: freeze, unfreeze, withdraw, delegate…)
+            '7fff1fc0033ec00f000000000000000000000000000000000000000000000000',
           keys,
         },
       ],
@@ -969,6 +1818,10 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     });
 
     if (unsignedTx.Error) {
+      // A witness (super representative) account must keep its witness permission, which this update does not carry
+      if (String(unsignedTx.Error).includes('witness permission is missed')) {
+        throw new Error('This account is a witness (super representative): its permissions cannot be set up with this tool. Nothing was changed.');
+      }
       throw new Error(String(unsignedTx.Error));
     }
 
@@ -976,19 +1829,27 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     return {
       success: result.success,
       tx_id: result.txId,
-      message: `Multisig configured: threshold=${params.threshold}, cosigners=${params.cosigner_addresses.join(',')}`,
+      message: `Multisig configured: threshold=${params.threshold}, cosigners=${params.cosigner_addresses.join(',')}. ` +
+        'The account\'s previous permissions were replaced: owner is this account alone, and this is its only active permission.',
     };
   }
 
   // ── 11. createMultisigTx ───────────────────────────────
 
   async createMultisigTx(params: ChainCreateMultisigTxParams): Promise<ChainUnsignedTxResult> {
-    await this.init();
+    assertTronAddress('to', params.to);
+    assertPositiveInteger('amount_sun', params.amount_sun);
+    const permissionId = params.permission_id ?? 2;
+    // 0 is owner, 1 witness; active permissions start at 2
+    if (!Number.isInteger(permissionId) || permissionId < 2) {
+      throw new Error(`Invalid permission_id: ${JSON.stringify(params.permission_id)}. Active permissions start at 2.`);
+    }
+    const owner = await this.wallet.getAddress();
     const unsignedTx = await this.tronGridPost('/wallet/createtransaction', {
-      owner_address: this.address,
+      owner_address: owner,
       to_address: params.to,
       amount: params.amount_sun,
-      Permission_id: params.permission_id ?? 2,
+      Permission_id: permissionId,
       visible: true,
     });
 
@@ -1004,45 +1865,44 @@ export class TronLinkOnChainCapability implements OnChainCapability {
 
   // ── 12. signMultisigTx ────────────────────────────────
 
-  async signMultisigTx(params: ChainSignMultisigTxParams): Promise<ChainSignedTxResult> {
-    let signingWallet: Wallet;
-    if (params.use_cosigner) {
-      if (!this.config.cosignerWallet) {
-        throw new Error('Cosigner wallet not configured. Provide cosignerWallet in OnChainConfig.');
-      }
-      signingWallet = this.config.cosignerWallet;
-    } else {
-      signingWallet = this.wallet;
-    }
-
-    // Sign a clean copy (without existing signatures) to get the new signature
-    const cleanTx = { ...params.transaction, signature: undefined };
-    const signedTx = await signTxWithWallet(signingWallet, cleanTx);
-    const newSignature = (signedTx.signature as string[])[0];
-
-    const existingSignatures = (params.transaction.signature as string[]) || [];
-    const finalTx = {
-      ...params.transaction,
-      signature: [...existingSignatures, newSignature],
-    };
-
-    return {
-      transaction: finalTx,
-      tx_id: params.transaction.txID as string,
-      signature: newSignature,
-    };
+  async signMultisigTx(_params: ChainSignMultisigTxParams): Promise<ChainSignedTxResult> {
+    throw new Error('Multisig signing is not supported yet.');
   }
 
   // ── 13. getStakingInfo ────────────────────────────────
 
-  async getStakingInfo(address?: string): Promise<ChainStakingInfo> {
-    await this.init();
-    const addr = address || this.address;
+  async getStakingInfo(address?: string): Promise<ChainStakingInfo & { delegated_bandwidth_sun: number; delegated_energy_sun: number }> {
+    if (address !== undefined) assertTronAddress('address', address);
+    const addr = address || (await this.wallet.getAddress());
 
-    const account = await this.tronGridPost('/wallet/getaccount', {
+    const readAccount = () => this.tronGridPost('/wallet/getaccount', {
       address: addr,
       visible: true,
     });
+    // Unstaked TRX is pending or withdrawable by the latest block's time, as
+    // the chain judges a withdrawal (java-tron: expire time <= that time) —
+    // not by this machine's clock, which may be off. An account with no
+    // unstaking needs no time: its record is all there is to tell. With
+    // some, the time is read first and the account again after it: what is
+    // told is then the account as it was when read — unless an entry ended
+    // while it was read, which one cancelled just before could be taken for
+    // (told as withdrawable): then, and only then (an entry about to end),
+    // the time is read once more, and the account again if one did end
+    let account = await readAccount();
+    let now = 0;
+    for (let attempt = 1; (account.unfrozenV2 ?? []).length > 0; attempt++) {
+      now = await this.latestBlockTime();
+      const readAt = Date.now();
+      account = await readAccount();
+      const waiting: number[] = (account.unfrozenV2 ?? [])
+        .map((uf: { unfreeze_expire_time?: number }) => uf.unfreeze_expire_time ?? 0)
+        .filter((end: number) => end > now);
+      // The chain's time moved on by about as long as the read took; a minute's margin on top
+      if (waiting.every((end) => end > now + (Date.now() - readAt) + EXPIRY_MARGIN_MS)) break;
+      const after = await this.latestBlockTime();
+      // After three tries, such an entry is told as still waiting: it was, at the time read first
+      if (waiting.every((end) => end > after) || attempt === 3) break;
+    }
 
     // Parse Stake 2.0 frozen balance
     const frozenV2 = account.frozenV2 ?? [];
@@ -1058,6 +1918,11 @@ export class TronLinkOnChainCapability implements OnChainCapability {
         frozenBandwidthSun += amount;
       }
     }
+    // What was staked and then delegated to another account is not in frozenV2:
+    // still this account's stake (in the total), but not to be unstaked or
+    // delegated again until it is taken back
+    const delegatedBandwidthSun = Number(account.delegated_frozenV2_balance_for_bandwidth ?? 0);
+    const delegatedEnergySun = Number(account.account_resource?.delegated_frozenV2_balance_for_energy ?? 0);
 
     // Parse votes
     const votes: Array<{ sr_address: string; vote_count: number }> = [];
@@ -1068,10 +1933,18 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       });
     }
 
-    // Parse pending unfreezing (Stake 2.0)
+    // Parse unstaking (Stake 2.0): an entry still waiting is pending; one
+    // whose waiting period is over can be withdrawn (getaccount does not add
+    // it up). Both come from this one account record — asked apart, an
+    // unstaking cancelled in between would show in one and not the other
     const unfreezeV2 = account.unfrozenV2 ?? [];
     const unfreezePending: ChainStakingInfo['unfreeze_pending'] = [];
+    let canWithdrawSun = 0;
     for (const uf of unfreezeV2) {
+      if ((uf.unfreeze_expire_time ?? 0) <= now) {
+        canWithdrawSun += Number(uf.unfreeze_amount ?? 0);
+        continue;
+      }
       unfreezePending.push({
         resource: uf.type === 'ENERGY' || uf.type === 1 ? 'ENERGY' : 'BANDWIDTH',
         unfreeze_amount_sun: uf.unfreeze_amount ?? 0,
@@ -1079,8 +1952,6 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       });
     }
 
-    // Canwithdraw amount
-    const canWithdrawSun = account.can_withdraw_unfrozen_amount ?? 0;
 
     return {
       address: addr,
@@ -1088,7 +1959,10 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       frozen_energy_sun: frozenEnergySun,
       frozen_bandwidth_trx: String(frozenBandwidthSun / 1_000_000),
       frozen_energy_trx: String(frozenEnergySun / 1_000_000),
-      total_frozen_trx: String((frozenBandwidthSun + frozenEnergySun) / 1_000_000),
+      total_frozen_trx: String((frozenBandwidthSun + frozenEnergySun + delegatedBandwidthSun + delegatedEnergySun) / 1_000_000),
+      // Not in frozen_*, which is what can be unstaked or delegated
+      delegated_bandwidth_sun: delegatedBandwidthSun,
+      delegated_energy_sun: delegatedEnergySun,
       votes,
       unfreeze_pending: unfreezePending,
       can_withdraw_amount_sun: canWithdrawSun,
@@ -1098,32 +1972,53 @@ export class TronLinkOnChainCapability implements OnChainCapability {
   // ── 14. swapV3 (Router API + V3 router execution) ──────
 
   async swapV3(params: ChainSwapV3Params): Promise<ChainSwapV3Result> {
-    await this.init();
+    return params.action === 'execute' ? this.oneAtATime(() => this.runSwapV3(params)) : this.runSwapV3(params);
+  }
+
+  private async runSwapV3(params: ChainSwapV3Params): Promise<ChainSwapV3Result & { status?: BroadcastStatus }> {
     const feeTier = params.fee_tier ?? 3000;
-    const slippage = params.slippage ?? 0.5;
-    const amountIn = BigInt(params.amount);
-    const isTrxIn = params.from_token.toUpperCase() === 'TRX';
-    const isTrxOut = params.to_token.toUpperCase() === 'TRX';
+    if (!V3_FEE_TIERS.includes(feeTier)) {
+      throw new Error(`Invalid fee_tier: ${JSON.stringify(params.fee_tier)}. Must be one of ${V3_FEE_TIERS.join(', ')}.`);
+    }
+    const sqrtPriceLimitText = params.sqrt_price_limit === undefined ? '0' : String(params.sqrt_price_limit).trim();
+    if (!/^\d+$/.test(sqrtPriceLimitText) || BigInt(sqrtPriceLimitText) >= 1n << 160n) {
+      throw new Error(`Invalid sqrt_price_limit: ${JSON.stringify(params.sqrt_price_limit)}. Must be a whole number below 2^160.`);
+    }
+    const slippage = this.resolveSlippage(params.slippage);
+    const { amountIn, isTrxIn, isTrxOut } = validateSwapTokens(params);
+    if (isTrxOut) {
+      // exactInputSingle pays out the pool's token, WTRX, not TRX
+      throw new Error('SunSwap V3 swaps cannot pay out TRX (the V3 router returns WTRX). Use chain_swap to receive TRX.');
+    }
+    this.assertSwapNetwork();
 
     // Resolve token addresses for Router API
     const fromTokenAddr = isTrxIn ? this.swapConstants.trxAddress : params.from_token;
     const toTokenAddr = isTrxOut ? this.swapConstants.trxAddress : params.to_token;
 
-    // Use Router API for estimate
+    // The swap executes in the V3 pool of the chosen fee tier, so quote only that pool
     const routeResp = await fetchRouterAPI(
       this.swapConstants.routerApiUrl,
       fromTokenAddr,
       toTokenAddr,
       String(amountIn),
+      V3_POOL_TYPES,
     );
-
-    if (!routeResp.data || routeResp.data.length === 0) {
+    const best = bestRouteWhere(
+      routeResp.data ?? [],
+      (versions, fees) => versions.length === 1 && versions[0] === 'v3' && fees[0] === feeTier,
+      { from: fromTokenAddr, to: toTokenAddr, amountIn },
+      this.swapConstants.trxAddress,
+      this.getWtrxAddress(),
+    );
+    if (!best) {
       throw new Error(
-        `No swap route found for ${params.from_token} → ${params.to_token} (amount: ${params.amount}).`,
+        `No SunSwap V3 pool with fee tier ${feeTier} found for ${params.from_token} → ${params.to_token} ` +
+        `(amount: ${params.amount}). Try another fee_tier (${V3_FEE_TIERS.join(', ')}).`,
       );
     }
 
-    const bestRoute = routeResp.data[0];
+    const bestRoute = best.route;
     const expectedOutRaw = bestRoute.amountOutRaw;
 
     if (params.action === 'estimate') {
@@ -1135,61 +2030,64 @@ export class TronLinkOnChainCapability implements OnChainCapability {
         expected_out: expectedOutRaw,
         fee_tier: feeTier,
         success: true,
-        price_impact: bestRoute.impact || undefined,
+        price_impact: impactPercent(bestRoute.impact),
         message: `Route: ${bestRoute.symbols.join(' → ')} via ${bestRoute.poolVersions.join('+')}` +
           `, expected: ${bestRoute.amountOut}`,
       };
     }
 
+    const owner = await this.wallet.getAddress();
+    await this.assertNoUnsettledTransactions();
+    await this.assertBalance(owner, isTrxIn ? undefined : params.from_token, amountIn);
+
     // Execute via V3 router
     const routerAddress = this.config.sunswapV3Router || this.swapConstants.v3Router;
-    const minOut = BigInt(expectedOutRaw) - (BigInt(expectedOutRaw) * BigInt(Math.round(slippage * 10))) / BigInt(1000);
+    const minOut = minAmountOut(expectedOutRaw, slippage);
     const deadline = Math.floor(Date.now() / 1000) + 1200;
 
-    const sqrtPriceLimit = params.sqrt_price_limit ? BigInt(params.sqrt_price_limit) : BigInt(0);
+    const sqrtPriceLimit = BigInt(sqrtPriceLimitText);
     const tokenIn = isTrxIn ? this.getWtrxAddress() : params.from_token;
-    const tokenOut = isTrxOut ? this.getWtrxAddress() : params.to_token;
+    const tokenOut = params.to_token;
 
     // Approve token to V3 router if not TRX
-    if (!isTrxIn) {
-      await this.ensureTokenAllowance(params.from_token, routerAddress, amountIn);
-    }
+    const approvalTxId = isTrxIn
+      ? undefined
+      : await this.ensureTokenAllowance(owner, params.from_token, routerAddress, amountIn);
 
     const parameter =
       padHex(to20ByteHex(tokenIn), 32) +
       padHex(to20ByteHex(tokenOut), 32) +
       uint256Hex(feeTier) +
-      padHex(to20ByteHex(this.address), 32) +
+      padHex(to20ByteHex(owner), 32) +
       uint256Hex(deadline) +
       uint256Hex(amountIn) +
       uint256Hex(minOut) +
       uint256Hex(sqrtPriceLimit);
 
-    const callValue = isTrxIn ? Number(amountIn) : 0;
+    const exactInputSingle = 'exactInputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))';
+    // exactInputSingle need not spend all of the input — a price limit, or
+    // liquidity that thinned out while the user was confirming, can stop it
+    // part-way. Unspent TRX would stay in the router, where anyone can claim
+    // it with refundETH(), so a TRX swap refunds it in the same transaction.
+    const [functionSelector, callParameter] = isTrxIn
+      ? ['multicall(bytes[])', encodeBytesArray([selector(exactInputSingle) + parameter, selector('refundETH()')])]
+      : [exactInputSingle, parameter];
 
-    const triggerResult = await this.tronGridPost('/wallet/triggersmartcontract', {
-      owner_address: this.address,
-      contract_address: routerAddress,
-      function_selector: 'exactInputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))',
-      parameter,
-      fee_limit: 200_000_000,
-      call_value: callValue,
-      visible: true,
+    const result = await this.afterApproval(approvalTxId, async () => {
+      const unsignedTx = await this.buildContractCall(
+        owner,
+        routerAddress,
+        functionSelector,
+        callParameter,
+        {
+          callValue: isTrxIn ? Number(amountIn) : 0,
+          feeLimit: 200_000_000,
+          failure: 'SunSwap V3 swap failed',
+          noTransaction: 'No transaction returned from SunSwap V3 trigger',
+        },
+      );
+      return this.signAndBroadcast(unsignedTx);
     });
-
-    if (triggerResult.result?.code) {
-      const msg = triggerResult.result.message
-        ? Buffer.from(triggerResult.result.message, 'hex').toString('utf8')
-        : 'SunSwap V3 swap failed';
-      throw new Error(msg);
-    }
-
-    const unsignedTx = triggerResult.transaction;
-    if (!unsignedTx) {
-      throw new Error('No transaction returned from SunSwap V3 trigger');
-    }
-
-    const result = await this.signAndBroadcast(unsignedTx);
     return {
       action: 'execute',
       from_token: params.from_token,
@@ -1199,8 +2097,9 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       fee_tier: feeTier,
       tx_id: result.txId,
       success: true,
-      price_impact: bestRoute.impact || undefined,
-      message: `Route: ${bestRoute.symbols.join(' → ')} via ${bestRoute.poolVersions.join('+')}`,
+      status: result.status,
+      price_impact: impactPercent(bestRoute.impact),
+      message: `Route: ${bestRoute.symbols.join(' → ')} via ${bestRoute.poolVersions.join('+')}${pendingNote(result)}`,
     };
   }
 

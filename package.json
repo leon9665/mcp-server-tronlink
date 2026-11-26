@@ -1,6 +1,6 @@
 {
   "name": "@tronlink/mcp-server-tronlink",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "description": "TronLink MCP Server - MCP server for controlling TronLink browser extension via AI agents",
   "license": "MIT",
   "type": "module",
@@ -13,19 +13,20 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "npm run clean && tsc -p tsconfig.json",
     "dev": "tsc -p tsconfig.json --watch",
     "start": "node dist/index.js",
     "start:e2e": "TL_MODE=e2e node dist/index.js",
     "start:prod": "TL_MODE=prod node dist/index.js",
-    "clean": "rm -rf dist"
+    "clean": "rm -rf dist",
+    "test": "npm run build && node --test --test-timeout=60000 test/*.test.mjs"
   },
   "dependencies": {
-    "@bankofai/agent-wallet": "^2.3.0",
-    "@noble/curves": "^2.0.1",
+    "@modelcontextprotocol/sdk": "^1.12.0",
     "@noble/hashes": "^2.0.1",
-    "@tronlink/tronlink-mcp-core": "^0.1.0",
+    "@tronlink/tronlink-mcp-core": "0.1.0",
     "playwright": "^1.49.0",
+    "tronlink-signer": "0.1.4",
     "ws": "^8.18.0"
   },
   "devDependencies": {

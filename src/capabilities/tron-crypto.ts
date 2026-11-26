@@ -1,78 +1,8 @@
-import { secp256k1 } from '@noble/curves/secp256k1.js';
-import { keccak_256 } from '@noble/hashes/sha3.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 
 // Base58 alphabet (no 0, O, I, l)
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-
-/**
- * Derive a TRON address (base58 + hex) from a 64-char hex private key.
- *
- * Steps:
- *  1. Uncompressed public key (65 bytes, 0x04 prefix)
- *  2. Drop the 0x04 prefix → 64 bytes
- *  3. Keccak-256 hash → 32 bytes
- *  4. Take the last 20 bytes
- *  5. Prepend 0x41 (TRON mainnet version byte) → 21 bytes
- *  6. Base58Check-encode for the T-address
- */
-export function privateKeyToAddress(privateKeyHex: string): {
-  address: string;
-  addressHex: string;
-} {
-  const privKeyBytes = hexToBytes(privateKeyHex);
-
-  // Uncompressed public key: 65 bytes (04 || x || y)
-  const uncompressed = secp256k1.getPublicKey(privKeyBytes, false);
-
-  // Remove the 0x04 prefix → 64 bytes (x || y)
-  const pubNoPrefix = uncompressed.slice(1);
-
-  // Keccak-256 of the 64 bytes
-  const hash = keccak_256(pubNoPrefix);
-
-  // Last 20 bytes of the hash
-  const addr20 = hash.slice(hash.length - 20);
-
-  // 21-byte payload: 0x41 + 20-byte address
-  const payload = new Uint8Array(21);
-  payload[0] = 0x41;
-  payload.set(addr20, 1);
-
-  const address = base58CheckEncode(payload);
-  const addressHex = bytesToHex(payload);
-
-  return { address, addressHex };
-}
-
-/**
- * Sign a TRON transaction given its raw_data_hex.
- *
- * Returns the 65-byte signature as 130 hex chars:
- *   r (32 bytes) + s (32 bytes) + recovery (1 byte)
- */
-export function signTransaction(rawDataHex: string, privateKeyHex: string): string {
-  const rawDataBytes = hexToBytes(rawDataHex);
-  const txHash = sha256(rawDataBytes);
-
-  // noble-curves ecdsa(Pointk1, sha256) prehashes with SHA-256 by default.
-  // We already computed SHA-256 ourselves, so disable prehash.
-  // format: 'recovered' returns 65 bytes: recovery(1) + r(32) + s(32)
-  const sigBytes = secp256k1.sign(txHash, hexToBytes(privateKeyHex), {
-    lowS: true,
-    prehash: false,
-    format: 'recovered',
-  });
-
-  // TRON expects: r(32) + s(32) + v(1), where v = recovery + 27
-  const recovery = sigBytes[0];
-  const result = new Uint8Array(65);
-  result.set(sigBytes.slice(1), 0);       // r(32) + s(32)
-  result[64] = recovery + 27;              // v = recovery + 27
-
-  return bytesToHex(result);
-}
 
 /**
  * Base58Check encode a payload (e.g. 21-byte TRON address).
@@ -139,6 +69,135 @@ export function addressToHex(base58Address: string): string {
 export function hexToAddress(hexAddress: string): string {
   const payload = hexToBytes(hexAddress);
   return base58CheckEncode(payload);
+}
+
+/**
+ * Throw unless `value` is a base58 TRON address ("T…") with a valid checksum.
+ * Transactions are built with `visible: true`, where the node accepts base58
+ * only, so 41-prefixed hex and EVM-style "0x…" addresses are rejected.
+ */
+export function assertTronAddress(field: string, value: unknown): asserts value is string {
+  if (typeof value === 'string') {
+    if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(value)) {
+      try {
+        const payload = base58CheckDecode(value);
+        if (payload.length === 21 && payload[0] === 0x41) return;
+      } catch {
+        // invalid checksum
+      }
+    }
+  }
+  throw new Error(
+    `Invalid ${field}: ${JSON.stringify(value)} is not a TRON address ` +
+    '(expected base58 "T…" with a valid checksum).',
+  );
+}
+
+// ── Transaction expiration ─────────────────────────────────
+
+/** Read a protobuf varint at `pos`. Returns [value, next position]. */
+function readVarint(bytes: Uint8Array, pos: number): [bigint, number] {
+  let value = 0n;
+  let shift = 0n;
+  for (;;) {
+    if (pos >= bytes.length) throw new Error('Malformed transaction: truncated varint');
+    const byte = bytes[pos++];
+    value |= BigInt(byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return [value, pos];
+    shift += 7n;
+  }
+}
+
+function encodeVarint(value: bigint): number[] {
+  const out: number[] = [];
+  while (value > 0x7fn) {
+    out.push(Number(value & 0x7fn) | 0x80);
+    value >>= 7n;
+  }
+  out.push(Number(value));
+  return out;
+}
+
+/** Field number of `expiration` in the Transaction.raw protobuf message. */
+const RAW_EXPIRATION_FIELD = 8;
+
+/**
+ * Push a transaction's expiration back by `extendMs`.
+ *
+ * Full nodes build transactions that expire ~60 seconds later, which is too
+ * short when a person has to review and confirm the signature in a wallet.
+ * The expiration is part of the signed payload, so raw_data, raw_data_hex and
+ * txID are all rewritten consistently. Must be called before signing.
+ *
+ * Returns the transaction unchanged if it has no expiration to extend.
+ */
+export function extendTransactionExpiration(
+  tx: Record<string, unknown>,
+  extendMs: number,
+): Record<string, unknown> {
+  const rawData = tx.raw_data as Record<string, unknown> | undefined;
+  const rawHex = tx.raw_data_hex;
+  if (!rawData || typeof rawData.expiration !== 'number' || typeof rawHex !== 'string') return tx;
+
+  const expiration = rawData.expiration + extendMs;
+  const bytes = hexToBytes(rawHex);
+  const out: number[] = [];
+  let replaced = false;
+  let pos = 0;
+
+  // Walk the top-level fields of Transaction.raw and rewrite only `expiration`
+  while (pos < bytes.length) {
+    const start = pos;
+    const [tag, afterTag] = readVarint(bytes, pos);
+    const field = Number(tag >> 3n);
+    const wireType = Number(tag & 7n);
+
+    let end: number;
+    if (wireType === 0) {
+      [, end] = readVarint(bytes, afterTag);
+    } else if (wireType === 2) {
+      const [length, afterLength] = readVarint(bytes, afterTag);
+      end = afterLength + Number(length);
+    } else if (wireType === 1) {
+      end = afterTag + 8;
+    } else if (wireType === 5) {
+      end = afterTag + 4;
+    } else {
+      throw new Error(`Malformed transaction: unsupported wire type ${wireType}`);
+    }
+    if (end > bytes.length) throw new Error('Malformed transaction: truncated field');
+
+    if (field === RAW_EXPIRATION_FIELD && wireType === 0) {
+      out.push(...bytes.subarray(start, afterTag), ...encodeVarint(BigInt(expiration)));
+      replaced = true;
+    } else {
+      out.push(...bytes.subarray(start, end));
+    }
+    pos = end;
+  }
+  if (!replaced) return tx;
+
+  const newRaw = Uint8Array.from(out);
+  return {
+    ...tx,
+    raw_data: { ...rawData, expiration },
+    raw_data_hex: bytesToHex(newRaw),
+    txID: bytesToHex(sha256(newRaw)),
+  };
+}
+
+/**
+ * Make sure a transaction built by the node is the one its txID names:
+ * TronLink signs the txID, so it must be the hash of the raw transaction.
+ */
+export function assertTransactionId(tx: Record<string, unknown>): void {
+  const { txID, raw_data_hex: rawHex } = tx;
+  if (typeof txID !== 'string' || typeof rawHex !== 'string' || !/^([0-9a-fA-F]{2})+$/.test(rawHex)) {
+    throw new Error('The node returned a transaction without a txID or raw data; nothing was signed.');
+  }
+  if (bytesToHex(sha256(hexToBytes(rawHex))) !== txID.toLowerCase()) {
+    throw new Error('The node returned a transaction whose txID does not match its raw data; nothing was signed.');
+  }
 }
 
 // ── Internal Base58 helpers ────────────────────────────────

@@ -12,7 +12,9 @@ TronLink MCP Server — a production-ready MCP server that enables AI agents (Cl
 Built on `@tronlink/tronlink-mcp-core`, it provides two operation modes:
 
 - **Playwright Mode** — browser automation to control the TronLink Chrome extension UI (navigate, click, type, screenshot, etc.)
-- **Direct API Mode** — on-chain operations via TronGrid API, GasFree transfers, and multi-signature management — no browser required
+- **Direct API Mode** — on-chain operations via TronGrid API and multi-signature management. Queries need nothing but a node URL; transactions are signed by **your own TronLink browser wallet**, one confirmation at a time
+
+The server never holds a private key, mnemonic, or wallet password. See [How Signing Works](#how-signing-works).
 
 ---
 
@@ -40,25 +42,24 @@ Built on `@tronlink/tronlink-mcp-core`, it provides two operation modes:
 │  └────────────────────────────────────────┘  │
 │                                              │
 │  ┌── Direct API Mode ─────────────────────┐  │
-│  │  TronLinkOnChainCapability (14 tools)  │  │
+│  │  TronLinkOnChainCapability (13 tools)  │  │
 │  │  ├── TRX/TRC20 transfer, swap, stake  │  │
 │  │  ├── Account & resource queries       │  │
-│  │  └── Multi-sig setup & signing        │  │
-│  │                                        │  │
-│  │  TronLinkGasFreeCapability (3 tools)   │  │
-│  │  ├── Zero-gas TRC20 transfers         │  │
-│  │  └── Account & transaction queries    │  │
+│  │  └── Multi-sig setup & create         │  │
 │  │                                        │  │
 │  │  TronLinkMultiSigCapability (5 tools)  │  │
 │  │  ├── Permission queries               │  │
 │  │  ├── Transaction submit & list        │  │
 │  │  └── WebSocket real-time monitoring   │  │
+│  │                                        │  │
+│  │  TronLinkWallet (1 tool)               │  │
+│  │  └── Signing via tronlink-signer (*)  │  │
 │  └────────────────────────────────────────┘  │
 │                    │ (uses)                   │
 │  ┌─────────────────▼──────────────────────┐  │
 │  │  @tronlink/tronlink-mcp-core               │  │
 │  │  ├── MCP Server (stdio transport)      │  │
-│  │  ├── 56+ tl_* tool handlers            │  │
+│  │  ├── tl_* tool handlers                │  │
 │  │  ├── Knowledge Store                   │  │
 │  │  └── Discovery Utils                   │  │
 │  └────────────────────────────────────────┘  │
@@ -76,13 +77,15 @@ Built on `@tronlink/tronlink-mcp-core`, it provides two operation modes:
 └──────────────────────────────────────────────┘
 ```
 
+(\*) Transactions are signed in the TronLink wallet of **your default browser**, through a local approval page on `127.0.0.1`. That is a different browser from the Playwright-driven Chromium shown above.
+
 ---
 
 ## Quick Start
 
 ### Zero-Config Mode (Fastest)
 
-Just configure `TL_TRONGRID_URL`. If no wallet exists, the server starts and shows two setup options instead of creating one immediately:
+Just configure `TL_TRONGRID_URL` (https; plain http only for a node on this machine or a private network). Signing is done by your TronLink browser wallet — there is no wallet to create and no key or password to configure:
 
 ```json
 {
@@ -99,22 +102,59 @@ Just configure `TL_TRONGRID_URL`. If no wallet exists, the server starts and sho
 }
 ```
 
-1. **Auto-create via MCP tool**: call `tl_wallet_create`
-   The server generates a random password, saves it to `~/.agent-wallet/runtime_secrets.json`, creates an encrypted `main` wallet, and enables the running session to use it.
-2. **Manual CLI setup**:
-   1. Create a wallet: `agent-wallet start local_secure --generate --wallet-id main`
-   2. Add `AGENT_WALLET_PASSWORD` to your `.mcp.json` env (must match the password used above)
-   3. Restart the MCP server
+The first time a tool needs your address or a signature, a local approval page (`http://127.0.0.1:3386`) opens in your default browser. Connect TronLink there, and confirm each transaction when asked.
 
-### Manual Setup (Existing Wallet or CLI-First)
+**Before you start**
 
-If you prefer to create a wallet yourself or use an existing one:
+- Install the TronLink extension in your **default browser** and unlock it.
+- Select the account you want to use, and the network that matches `TL_TRONGRID_URL`.
+- Be at the computer: every transaction waits for your confirmation.
 
-1. Create a wallet: `agent-wallet start local_secure --generate --wallet-id main`
-2. Add `AGENT_WALLET_PASSWORD` to your `.mcp.json` env (must match the password used above)
-3. Restart the MCP server
+### How Signing Works
 
-Once a wallet is configured (auto or manual), on-chain tools (`tl_chain_*`, `tl_gasfree_*`, `tl_multisig_*`) become available.
+```
+tool call ──► server builds the transaction ──► approval page ──► you confirm in TronLink
+                                                                        │
+            result ◄── server broadcasts it via TL_TRONGRID_URL ◄── signature
+```
+
+| Topic | Behaviour |
+|-------|-----------|
+| **Keys** | Stay in TronLink. The server only receives signatures. |
+| **Connecting** | `tl_wallet_connect` (or the first tool that needs your address) opens the approval page. If TronLink does not answer within 60 seconds the call fails and tells you what to check. |
+| **Confirming** | Every transaction is shown on the approval page and must be confirmed in TronLink within 5 minutes (`TL_CONFIRM_TIMEOUT` shortens this). After that the request is withdrawn — nothing is signed. Transactions are built to stay valid for the whole window. |
+| **Account** | The signing account is whichever account is selected in TronLink. Switch it in TronLink and the next call uses the new one; if the approval page was closed, the account is read again on the next call. A transaction built for one account is never sent to another for signing. |
+| **Network** | TronLink is switched to the network the server is configured for (see `TL_NETWORK`). Before the first signature, the server asks `TL_TRONGRID_URL` which chain it serves and refuses to sign if that is a different network, so TronLink can never show "Nile" for a mainnet transaction. |
+| **Read-only calls** | Queries that are given an address (`tl_chain_get_account`, `tl_chain_get_tokens`, `tl_chain_get_history`, `tl_chain_get_staking`, `tl_chain_get_tx`) never open the wallet. |
+| **Cancelled calls** | When the MCP client cancels a call (most clients do so when their own timeout runs out), the pending confirmation is withdrawn from the approval page, so it cannot be approved later by accident. A client that stops waiting without cancelling leaves it there until the confirmation window ends. |
+| **Contract calls** | For TRC20 transfers, swaps and token approvals, the server waits up to about 30 seconds for the execution result. A call that reverts or runs out of energy is reported as a failure (with the reason and the fee charged), not as success; if no result arrives in time, the result says so (`status: "pending"`) and gives the txID to check. A token can also take a call and change nothing without failing it, so a TRC20 transfer is reported as sent only if the token recorded it (its `Transfer` event), and a swap is sent only once its approval shows in the token's allowance. A token that keeps part of a transfer as a fee is reported with what the recipient received. |
+| **Unclear broadcasts** | If the broadcast request fails, the server looks the transaction up on-chain before answering. If it still cannot tell, the error says so and includes the txID — check it before retrying, so nothing is sent twice. A lookup the node answers with an error counts as no answer, never as "not found". |
+| **Multi-step operations** | A token swap may ask for two confirmations: a token approval, then the swap. The approval covers only the amount of that swap (never an unlimited allowance), so swapping a token usually asks for an approval each time. The swap is only sent once the approval is on-chain. If you reject the second, the approval stays on-chain; the error says so. Transactions run one at a time: a second transfer, swap, stake, delegation or multisig setup started meanwhile waits until the first has its outcome, and only then checks the balance and is shown for confirmation. Any transaction (transfer, stake, delegation, multisig setup, swap) is refused while an earlier one still has no outcome, so a retry cannot send it twice. Once the earlier one is on-chain, the next call is refused once more with its outcome (except a token approval: the retried swap just goes ahead); once it has expired without landing, it did not happen and the next call goes ahead. |
+
+**MCP client timeouts**: a signing tool call can take `TL_CONFIRM_TIMEOUT` plus about 90 seconds — connecting on first use, broadcasting, and waiting for a contract call's result after you confirm — and longer if the node answers slowly. A swap that needs a token approval asks for two confirmations, so allow for the confirmation window twice. A call made while another transaction is under way waits for it first, so it takes that much longer. Set your MCP client's tool timeout to at least that, or lower `TL_CONFIRM_TIMEOUT` until it fits.
+- A client that cancels while the confirmation is still pending is safe: the request is withdrawn, so it cannot be approved later. Without a cancellation the request stays on the approval page until `TL_CONFIRM_TIMEOUT` runs out — confirming it then still sends the transaction.
+- A client that gives up *after* you confirmed is not: the transaction may already be broadcast, but the client only sees a timeout. If the client sends a cancellation, the server does not broadcast a transaction it has not sent yet, and refuses the next transaction once if it had. A client that gives up without cancelling gets no such protection. A cancellation that crosses the server's answer on the wire is not seen either: the call had already finished. Either way, look the transaction up (`tl_chain_get_history`) before retrying, or it may be sent twice.
+
+**Not supported**
+
+- **Unattended signing** — CI, headless servers, or any setup without a person and a browser. Read-only tools still work there.
+- **Signing multisig transactions** — setting up permissions, creating unsigned multisig transactions, and the multisig service tools work; producing the signatures does not yet.
+
+### Upgrading from 0.1.x
+
+Earlier versions kept an encrypted wallet on disk through `@bankofai/agent-wallet`. That is gone:
+
+| Removed | Replacement |
+|---------|-------------|
+| `AGENT_WALLET_PASSWORD`, `AGENT_WALLET_DIR` | None needed — TronLink holds the keys |
+| `TL_OWNER_WALLET_ID`, `TL_COSIGNER_WALLET_ID` | Switch the account in TronLink |
+| `tl_wallet_list`, `tl_wallet_create`, `tl_wallet_set_active` | `tl_wallet_connect` |
+| `tl_chain_sign_multisig_tx` | Not supported yet |
+| `tl_seed_contract`, `tl_seed_contracts`, `tl_get_contract_address`, `tl_list_contracts` | Not supported — there is no local chain to deploy test contracts to |
+| `tl_gasfree_get_account`, `tl_gasfree_get_transactions`, `tl_gasfree_send` | Not supported yet — the GasFree API needs signed requests (and transfers a TIP-712 permit) that the server does not make yet; of `TL_GASFREE_*`, only `TL_GASFREE_BASE_URL` is read, to detect the network |
+| Inputs not matching a tool's schema were passed through | Rejected with `TL_INVALID_INPUT` (for example a number where `tl_chain_send` expects the string `amount`, or a field the tool does not have) |
+
+The server never touches `~/.agent-wallet/`. If a wallet there holds funds, move them (or import the key into TronLink yourself) and then delete that directory — it contains the wallet keys together with the password that unlocks them.
 
 ### Playwright Setup
 
@@ -135,14 +175,7 @@ npm install
 npm run build
 ```
 
-#### 3. Create Wallet Locally (required for on-chain tools)
-
-```bash
-npm install -g @bankofai/agent-wallet
-agent-wallet start local_secure --generate --wallet-id main
-```
-
-#### 4. Configure MCP JSON
+#### 3. Configure MCP JSON
 
 All configuration is injected via the `env` field in the MCP JSON. The server does **not** read `.env` files.
 
@@ -157,16 +190,18 @@ See the "Integration" section below. For variable reference, see `.env.example`.
 Controls the TronLink Chrome extension through Playwright. Requires a built TronLink extension.
 
 **Use when you need to:**
-- Automate wallet UI interactions (import wallet, navigate screens, click buttons)
+- Automate wallet UI interactions (navigate screens, click buttons, read state)
 - Test DApp integrations (connect wallet, sign transactions via popup)
 - Take screenshots of wallet/DApp state
 - Run end-to-end tests against the TronLink UI
 
-**Tools (27):** `tl_launch`, `tl_cleanup`, `tl_navigate`, `tl_click`, `tl_type`, `tl_screenshot`, `tl_get_state`, `tl_describe_screen`, `tl_accessibility_snapshot`, `tl_list_testids`, `tl_switch_to_tab`, `tl_close_tab`, `tl_wait_for`, `tl_wait_for_notification`, `tl_scroll`, `tl_keyboard`, `tl_evaluate`, `tl_clipboard`, `tl_seed_contract`, `tl_seed_contracts`, `tl_get_contract_address`, `tl_list_contracts`, `tl_set_context`, `tl_get_context`, `tl_run_steps`, `tl_list_flows`, `tl_list_testids`
+**Tools (26):** `tl_launch`, `tl_cleanup`, `tl_navigate`, `tl_click`, `tl_type`, `tl_screenshot`, `tl_get_state`, `tl_describe_screen`, `tl_accessibility_snapshot`, `tl_list_testids`, `tl_switch_to_tab`, `tl_close_tab`, `tl_wait_for`, `tl_wait_for_notification`, `tl_scroll`, `tl_keyboard`, `tl_evaluate`, `tl_clipboard`, `tl_set_context`, `tl_get_context`, `tl_run_steps`, `tl_list_flows`, and the four `tl_knowledge_*` tools
+
+> The automated browser is a separate Chromium with its own copy of TronLink. It is **not** the wallet that signs Direct API transactions — that is the TronLink in your default browser.
 
 ### Direct API Mode — On-Chain Operations
 
-Calls TRON blockchain APIs directly using TronWeb-compatible REST calls and local cryptographic signing. **No browser or extension required.**
+Calls TRON blockchain APIs directly over REST. **No Playwright browser or extension build is required.** Queries run on their own; anything that moves funds is signed in your TronLink wallet (see [How Signing Works](#how-signing-works)).
 
 **Use when you need to:**
 - Query account balances, resources, and transaction history
@@ -174,17 +209,16 @@ Calls TRON blockchain APIs directly using TronWeb-compatible REST calls and loca
 - Stake/unstake TRX, delegate bandwidth/energy
 - Execute token swaps via SunSwap V2/V3
 - Manage multi-signature wallets and transactions
-- Send gas-free TRC20 transfers
 
 **Tool groups:**
 
 | Group | Tools | Required Config |
 |-------|-------|----------------|
-| **On-Chain** (14) | `tl_chain_*` | `agent-wallet` + `TL_TRONGRID_URL` |
+| **On-Chain** (13) | `tl_chain_*` | `TL_TRONGRID_URL` (+ TronLink wallet for transactions) |
 | **MultiSig** (5) | `tl_multisig_*` | `TL_MULTISIG_BASE_URL` + credentials |
-| **GasFree** (3) | `tl_gasfree_*` | `TL_GASFREE_BASE_URL` + API key |
+| **Wallet** (1) | `tl_wallet_connect` | TronLink wallet |
 
-**Both modes can run simultaneously** — configure what you need and the server enables the corresponding tools automatically.
+**Both modes can run simultaneously** — configure what you need. All tools are always listed; one whose service is not configured answers with what to set.
 
 ---
 
@@ -196,43 +230,38 @@ Calls TRON blockchain APIs directly using TronWeb-compatible REST calls and loca
 |----------|-------------|---------|
 | **Playwright Mode** | | |
 | `TRONLINK_EXTENSION_PATH` | TronLink extension build directory (containing `manifest.json`) | Auto-detected |
-| `TRONLINK_SOURCE_PATH` | TronLink extension source directory (enables Build capability) | — |
-| `TL_MODE` | Working mode: `e2e` (test) or `prod` (production) | `prod` |
-| `TL_HEADLESS` | Run browser in headless mode: `true` / `false` | `false` |
+| `TL_MODE` | Working mode of the automated browser: `e2e` (test) or `prod` (production) | `prod` |
+| `TL_HEADLESS` | Run the automated browser in headless mode: `true` / `false`. Does not affect signing, which always needs your default browser | `false` |
 | `TL_SLOW_MO` | Playwright slow-motion delay in ms (for debugging) | `0` |
 | **TronGrid API** | | |
 | `TL_TRONGRID_URL` | TronGrid full-node API URL | — |
-| `TL_TRONGRID_API_KEY` | TronGrid API Key (required for Mainnet, not needed for Nile/Shasta) | — |
-| **Wallet (agent-wallet)** | | |
-| `AGENT_WALLET_PASSWORD` | Encryption password (optional if using `tl_wallet_create`; required for manual or existing wallets) | Auto-generated by `tl_wallet_create` |
-| `AGENT_WALLET_DIR` | Custom wallet storage directory | `~/.agent-wallet` |
-| `TL_OWNER_WALLET_ID` | Owner wallet ID for multisig signing | active wallet |
-| `TL_COSIGNER_WALLET_ID` | Co-signer wallet ID for multisig | — |
+| `TL_TRONGRID_API_KEY` | TronGrid API Key (strongly recommended for Mainnet — without one TronGrid allows only a few requests per second; not needed for Nile/Shasta) | — |
+| `TL_NETWORK` | Network TronLink signs on: `mainnet` / `nile` / `shasta`. Set it when `TL_TRONGRID_URL` doesn't reveal the network (e.g. a self-hosted node) | Detected from `TL_TRONGRID_URL` (or the other service URLs if it is unset), else `mainnet` |
+| **Wallet (TronLink signer)** | | |
+| `TRON_HTTP_PORT` | Port of the local approval page (auto-increments if in use) | `3386` |
+| `TRON_HTTP_STRICT_PORT` | Set to `1` to fail instead of moving to the next port when `TRON_HTTP_PORT` is taken | — |
+| `TL_CONFIRM_TIMEOUT` | Seconds a transaction waits for your confirmation before it is withdrawn (30–300) | `300` |
 | **On-Chain** | | |
 | `TL_SUNSWAP_ROUTER` | SunSwap V2 Router contract address | Official router for the network |
 | `TL_SUNSWAP_V3_ROUTER` | SunSwap V3 SwapRouter contract address | Official router for the network |
 | `TL_WTRX_ADDRESS` | WTRX contract address | WTRX for the network |
+| `TL_SWAP_MAX_SLIPPAGE` | Highest slippage tolerance (percent) a swap may request; larger values are rejected. Between 0.01 and 50 | `5` |
 | **Multi-Signature** | | |
 | `TL_MULTISIG_BASE_URL` | Multi-sig service API URL | — |
 | `TL_MULTISIG_SECRET_ID` | Multi-sig service Secret ID | — |
 | `TL_MULTISIG_SECRET_KEY` | Multi-sig service Secret Key (HmacSHA256 signing key) | — |
 | `TL_MULTISIG_CHANNEL` | Multi-sig service channel name | — |
-| **GasFree** | | |
-| `TL_GASFREE_BASE_URL` | GasFree service URL | — |
-| `TL_GASFREE_API_KEY` | GasFree API Key | — |
-| `TL_GASFREE_API_SECRET` | GasFree API Secret | — |
 
-> Configuring multisig env vars (`BASE_URL` + `SECRET_ID` + `SECRET_KEY` + `CHANNEL`) auto-enables the `tl_multisig_*` tools.
+> Configuring multisig env vars (`BASE_URL` + `SECRET_ID` + `SECRET_KEY` + `CHANNEL`) makes the `tl_multisig_*` tools usable; until all four are set they answer that the multisig service is not configured.
 >
-> Configuring `agent-wallet` + `TL_TRONGRID_URL` enables the `tl_chain_*` on-chain tool group (14 tools).
+> Configuring `TL_TRONGRID_URL` enables the `tl_chain_*` on-chain tool group (13 tools).
 >
-> Configuring `TL_GASFREE_BASE_URL` + `TL_GASFREE_API_KEY` enables the `tl_gasfree_*` gas-free transfer tool group (3 tools).
 >
-> **Security**: Private keys are managed by `@bankofai/agent-wallet` with encrypted local storage (`local_secure`). Plain-text keys in env vars are not supported. If no wallet exists at startup, the server shows two paths: call `tl_wallet_create` to auto-generate one (password saved to `~/.agent-wallet/runtime_secrets.json`), or create one manually via CLI and set `AGENT_WALLET_PASSWORD`.
+> **Security**: see [Security Model](#security-model).
 
 ### API Key Acquisition Guide
 
-#### TronGrid API Key (required for on-chain operations)
+#### TronGrid API Key (strongly recommended on Mainnet)
 
 > Used by all `tl_chain_*` tools (balance queries, transfers, staking, swaps, etc.)
 
@@ -241,7 +270,7 @@ Calls TRON blockchain APIs directly using TronWeb-compatible REST calls and loca
 | **Portal** | https://www.trongrid.io/ |
 | **Cost** | Free (100,000 requests/day); paid plans available |
 | **Testnet** | Nile/Shasta do **not** require an API Key |
-| **Mainnet** | API Key is **required** |
+| **Mainnet** | Works without one, but only for a few requests per second: calls then fail with HTTP 429. Strongly recommended |
 
 **Steps:**
 1. Visit https://www.trongrid.io/ → click `Sign Up`
@@ -250,34 +279,16 @@ Calls TRON blockchain APIs directly using TronWeb-compatible REST calls and loca
 4. Enter project name → generate key
 5. Copy the API Key into `TL_TRONGRID_API_KEY`
 
-#### GasFree API Key (gas-free TRC20 transfers)
-
-> Used by `tl_gasfree_*` tools — TRC20 token transfers where gas fees are paid by the service provider
-
-| Item | Details |
-|------|---------|
-| **Developer Center** | https://developer.gasfree.io/ |
-| **API Spec** | https://gasfree.io/specification |
-| **SDK** | `npm install @gasfree/gasfree-sdk` ([GitHub](https://github.com/gasfreeio/gasfree-sdk-js)) |
-| **Testnet URL** | `https://open-test.gasfree.io/nile/` |
-| **Mainnet URL** | `https://open.gasfree.io/tron/` |
-
-**Steps:**
-1. Visit https://developer.gasfree.io → register a developer account
-2. Create an application → system generates `API Key` and `API Secret`
-3. Fill in `TL_GASFREE_API_KEY` and `TL_GASFREE_API_SECRET`
-4. Note: Nile testnet also requires a key, but approval is fast
-
 #### SunSwap Router Addresses (DEX trading)
 
-> `tl_chain_swap` uses the SunSwap V2 Router; `tl_chain_swap_v3` uses the SunSwap V3 SwapRouter (`exactInputSingle`).
+> `tl_chain_swap` uses the SunSwap V2 Router; `tl_chain_swap_v3` uses the SunSwap V3 SwapRouter (`exactInputSingle`). Each is quoted only from routes it can execute: V2 pools for `tl_chain_swap`, the V3 pool of the requested `fee_tier` for `tl_chain_swap_v3`. `tl_chain_swap_v3` cannot pay out TRX — the V3 router returns WTRX — so use `tl_chain_swap` to receive TRX.
 
 | Network | V2 Router (`TL_SUNSWAP_ROUTER`) | V3 SwapRouter (`TL_SUNSWAP_V3_ROUTER`) |
 |---------|---------------------|---------------------|
 | **Mainnet** | `TNJVzGqKBWkJxJB5XYSqGAwUTV15U24pPq` | `TQAvWQpT9H916GckwWDJNhYZvQMkuRL7PN` |
 | **Nile** | `TYMjxCXfqLpMWW1QToP6hbcjpion7EE25p` | `TFkswj6rUfK3cQtFGzungCkNXxD2UCpEVD` |
 
-Source: SunSwap official contract addresses ([V2](https://docs.sun.io/protocols/sunswap-v2/reference/contract/), [V3](https://docs.sun.io/protocols/sunswap-v3/reference/contract/)). These are the built-in defaults, so no configuration is needed; set the variables only to override them.
+Source: SunSwap official contract addresses ([V2](https://docs.sun.io/protocols/sunswap-v2/reference/contract/), [V3](https://docs.sun.io/protocols/sunswap-v3/reference/contract/)). These are the built-in defaults, so no configuration is needed; set the variables only to override them. An override is not tied to a network: it is used on whichever network `TL_TRONGRID_URL` points to, so change or remove it whenever you switch networks.
 
 > The SunSwap Smart Router (`TCFNp…` / `TB6x…`) is **not** compatible with `TL_SUNSWAP_V3_ROUTER` — it does not implement `exactInputSingle`.
 
@@ -306,27 +317,9 @@ No configuration needed — the default matches the WTRX used by the network's S
 
 **Production**: Contact the TronLink team for official credentials.
 
-#### Wallet Setup (Optional — auto-created if not configured)
+#### Wallet Setup
 
-If no wallet exists, the server will prompt you to choose one of two paths:
-
-1. **Auto-create in the current MCP session**: call `tl_wallet_create`
-2. **Manual CLI setup**: create the wallet yourself, then set `AGENT_WALLET_PASSWORD` and restart
-
-Manual CLI commands:
-
-```bash
-# 1. Install agent-wallet CLI
-npm install -g @bankofai/agent-wallet
-
-# 2. Create an encrypted wallet
-agent-wallet start local_secure --generate --wallet-id main
-
-# 3. (Optional) Create a cosigner wallet for multisig
-agent-wallet start local_secure --generate --wallet-id cosigner
-```
-
-You can also manage wallets at runtime via MCP tools: `tl_wallet_list`, `tl_wallet_create`, `tl_wallet_set_active`.
+Nothing to configure on the server. Install the TronLink extension in your default browser, select the account and network you want to use, and call `tl_wallet_connect` (or any on-chain tool) to connect.
 
 #### Quick Config Reference (Nile Testnet .mcp.json)
 
@@ -342,16 +335,10 @@ You can also manage wallets at runtime via MCP tools: `tl_wallet_list`, `tl_wall
         "TL_MODE": "prod",
         "TL_HEADLESS": "false",
         "TL_TRONGRID_URL": "https://nile.trongrid.io",
-        "AGENT_WALLET_PASSWORD": "your-wallet-password",
-        "TL_SUNSWAP_ROUTER": "TYMjxCXfqLpMWW1QToP6hbcjpion7EE25p",
-        "TL_SUNSWAP_V3_ROUTER": "TFkswj6rUfK3cQtFGzungCkNXxD2UCpEVD",
         "TL_MULTISIG_BASE_URL": "https://apinile.walletadapter.org",
         "TL_MULTISIG_SECRET_ID": "TEST",
         "TL_MULTISIG_SECRET_KEY": "TESTTESTTEST",
-        "TL_MULTISIG_CHANNEL": "test",
-        "TL_GASFREE_BASE_URL": "https://open-test.gasfree.io/nile/",
-        "TL_GASFREE_API_KEY": "your_gasfree_api_key",
-        "TL_GASFREE_API_SECRET": "your_gasfree_api_secret"
+        "TL_MULTISIG_CHANNEL": "test"
       }
     }
   }
@@ -360,9 +347,9 @@ You can also manage wallets at runtime via MCP tools: `tl_wallet_list`, `tl_wall
 
 > Testnet TRX faucet: https://nileex.io/join/getJoinPage
 
-#### API-Only Config (no Playwright, no browser)
+#### API-Only Config (no Playwright)
 
-If you only need direct API tools (on-chain, multisig, gasfree) without browser automation, you can omit `TRONLINK_EXTENSION_PATH`:
+If you only need direct API tools (on-chain, multisig) without browser automation, you can omit `TRONLINK_EXTENSION_PATH`:
 
 ```json
 {
@@ -373,32 +360,26 @@ If you only need direct API tools (on-chain, multisig, gasfree) without browser 
       "cwd": ".",
       "env": {
         "TL_TRONGRID_URL": "https://nile.trongrid.io",
-        "AGENT_WALLET_PASSWORD": "your-wallet-password",
         "TL_MULTISIG_BASE_URL": "https://apinile.walletadapter.org",
         "TL_MULTISIG_SECRET_ID": "TEST",
         "TL_MULTISIG_SECRET_KEY": "TESTTESTTEST",
-        "TL_MULTISIG_CHANNEL": "test",
-        "TL_GASFREE_BASE_URL": "https://open-test.gasfree.io/nile/",
-        "TL_GASFREE_API_KEY": "your_gasfree_api_key",
-        "TL_GASFREE_API_SECRET": "your_gasfree_api_secret"
+        "TL_MULTISIG_CHANNEL": "test"
       }
     }
   }
 }
 ```
 
-This configuration enables API tools (including 3 wallet management tools) without launching a browser. Playwright-based tools (`tl_launch`, `tl_click`, etc.) will not be available. If `AGENT_WALLET_PASSWORD` is omitted, startup will prompt you to choose either `tl_wallet_create` or manual CLI setup.
+This configuration enables the API tools (including `tl_wallet_connect`) without an extension build. Playwright-based tools (`tl_launch`, `tl_click`, etc.) need `TRONLINK_EXTENSION_PATH`. Transactions are still confirmed in the TronLink wallet of your default browser.
 
 ### Extension Path Auto-Detection
 
 If `TRONLINK_EXTENSION_PATH` is not set, the server searches these locations:
 
-1. `./dist`
-2. `./dist/prd`
-3. `../tronlink-extension-pro/dist`
-4. `../tronlink-extension-pro/dist/prd`
+- a `tronlink-extension-pro/dist` (or `dist/prd`) directory next to, or one level above, the directory the server is started from
+- the same next to, or one level above, the directory this server is installed in
 
-Condition: directory contains a `manifest.json` file.
+Condition: directory contains a `manifest.json` file. A `TRONLINK_EXTENSION_PATH` that is set but does not exist is not replaced by a build found this way: `tl_launch` fails until it is corrected. The current directory's own `dist` is not searched: the server may be started from any project, and that project's build must not be loaded as TronLink.
 
 ---
 
@@ -406,15 +387,7 @@ Condition: directory contains a `manifest.json` file.
 
 ### Option 1: Project-Level `.mcp.json` (Recommended)
 
-The project includes a `.mcp.json` file. Claude Code auto-detects it. Fill in your credentials. If no wallet exists yet, either call `tl_wallet_create` after startup, or create the wallet locally first and set `AGENT_WALLET_PASSWORD`:
-
-```bash
-# .mcp.json already exists, edit directly
-# Fill in TL_MULTISIG_SECRET_ID / SECRET_KEY / CHANNEL etc.
-# If you want the manual wallet path, also add AGENT_WALLET_PASSWORD after creating the wallet locally
-```
-
-`.mcp.json` example:
+Create a `.mcp.json` file in the project root. Claude Code auto-detects it.
 
 ```json
 {
@@ -429,7 +402,6 @@ The project includes a `.mcp.json` file. Claude Code auto-detects it. Fill in yo
         "TL_HEADLESS": "false",
         "TL_SLOW_MO": "0",
         "TL_TRONGRID_URL": "https://nile.trongrid.io",
-        "AGENT_WALLET_PASSWORD": "your-wallet-password",
         "TL_TRONGRID_API_KEY": "",
         "TL_MULTISIG_BASE_URL": "https://apinile.walletadapter.org",
         "TL_MULTISIG_SECRET_ID": "your-secret-id",
@@ -456,7 +428,6 @@ Edit `~/Library/Application Support/Claude/claude_desktop_config.json`:
       "env": {
         "TRONLINK_EXTENSION_PATH": "/absolute/path/to/tronlink-extension-pro/dist",
         "TL_TRONGRID_URL": "https://nile.trongrid.io",
-        "AGENT_WALLET_PASSWORD": "your-wallet-password",
         "TL_MULTISIG_BASE_URL": "https://apinile.walletadapter.org",
         "TL_MULTISIG_SECRET_ID": "your-secret-id",
         "TL_MULTISIG_SECRET_KEY": "your-secret-key",
@@ -479,8 +450,7 @@ Edit `~/.claude/settings.json` or project-level `.claude/settings.json`:
       "args": ["/absolute/path/to/mcp-server-tronlink/dist/index.js"],
       "env": {
         "TRONLINK_EXTENSION_PATH": "/absolute/path/to/tronlink-extension-pro/dist",
-        "TL_TRONGRID_URL": "https://nile.trongrid.io",
-        "AGENT_WALLET_PASSWORD": "your-wallet-password"
+        "TL_TRONGRID_URL": "https://nile.trongrid.io"
       }
     }
   }
@@ -502,14 +472,19 @@ User: What is the balance of my account, and send 10 TRX to TAbCdEf...
 
 AI executes:
 1. tl_chain_get_address()
-   → { address: "TVGcWWdJn9EnJP1LHCJDQaVCEcGsapKrVF" }
+   → { address: "TVGcWWdJn9EnJP1LHCJDQaVCEcGsapKrVF", address_hex: "41d3..." }
 
 2. tl_chain_get_account({ address: "TVGcWWdJn9EnJP1LHCJDQaVCEcGsapKrVF" })
-   → { balance_trx: "100.5", bandwidth: 600, energy: 0, ... }
+   → { balance_trx: "100.5", balance_sun: 100500000,
+       bandwidth: { free_net_limit: 600, ... }, energy: { energy_limit: 0, ... }, ... }
 
 3. tl_chain_send({ to: "TAbCdEf...", amount: "10" })
-   → { txId: "abc123...", success: true }
+   ⏳ waits for you to confirm the transfer in TronLink
+   → { success: true, tx_id: "abc123...", message: "Sent 10 TRX to TAbCdEf..." }
+     (the node accepted it; tl_chain_get_tx shows when it is in a block)
 ```
+
+> `tl_chain_send` takes TRX amounts in TRX (`"10"` = 10 TRX), but TRC10/TRC20 amounts in the token's smallest unit.
 
 ### Example 2: Direct API — Stake TRX and Delegate Energy
 
@@ -518,7 +493,8 @@ User: Stake 100 TRX for energy, then delegate energy to TAbCdEf...
 
 AI executes:
 1. tl_chain_stake({ action: "freeze", amount_trx: 100, resource: "ENERGY" })
-   → { txId: "...", success: true }
+   ⏳ confirm in TronLink
+   → { success: true, tx_id: "..." }
 
 2. tl_chain_resource({
      action: "delegate",
@@ -526,7 +502,8 @@ AI executes:
      amount_trx: 50,
      receiver: "TAbCdEf..."
    })
-   → { txId: "...", success: true }
+   ⏳ confirm in TronLink
+   → { success: true, tx_id: "..." }
 ```
 
 ### Example 3: Direct API — Token Swap via SunSwap
@@ -536,33 +513,26 @@ User: Swap 10 TRX for USDT
 
 AI executes:
 1. tl_chain_swap_v3({
+     action: "estimate",
+     from_token: "TRX",
+     to_token: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+     amount: "10000000"    // smallest unit: 10 TRX = 10,000,000 sun
+   })
+   → { expected_out: "1520000", ... }   (shown to the user, no confirmation needed)
+2. tl_chain_swap_v3({
      action: "execute",
      from_token: "TRX",
      to_token: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
-     amount: "10000000",   // smallest unit: 10 TRX = 10,000,000 sun
-     slippage: 1
+     amount: "10000000",
+     slippage: 1           // percent; 0.01–5 by default
    })
-   → { txId: "...", amountOut: "1.52", ... }
+   ⏳ confirm in TronLink
+   → { success: true, tx_id: "...", expected_out: "1520000", ... }
 ```
 
-### Example 4: Direct API — GasFree Transfer
+> `slippage` is a percentage. Values outside 0.01–5 are rejected; raise the ceiling with `TL_SWAP_MAX_SLIPPAGE` if you need more. Selling a token usually asks for a second confirmation first: an approval for the SunSwap router covering exactly the amount being sold.
 
-```
-User: Send 10 USDT to TAbCdEf... without paying gas
-
-AI executes:
-1. tl_gasfree_get_account({ address: "TVGcWWdJn9..." })
-   → { eligible: true, daily_quota_remaining: 3, supported_tokens: [...] }
-
-2. tl_gasfree_send({
-     to: "TAbCdEf...",
-     contract_address: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
-     amount: "10"
-   })
-   → { txId: "...", success: true, gas_paid_by: "gasfree" }
-```
-
-### Example 5: Direct API — Multi-Signature Workflow
+### Example 4: Direct API — Multi-Signature Workflow
 
 ```
 User: Check my multisig permissions and submit a transaction
@@ -584,30 +554,37 @@ AI executes:
    → { success: true, code: 0, message: "OK" }
 
 4. tl_multisig_connect_ws({ address: "TXz9dfkjui6..." })
-   → { connected: true }  // real-time pending tx notifications
+   → { connected: true }  // notifications cannot be read through a tool yet: poll tl_multisig_list_tx
 ```
 
-### Example 6: Playwright — Launch Wallet and Check State
+> The `signature` passed to `tl_multisig_submit_tx` has to be produced elsewhere (for example in the TronLink wallet itself) — this server cannot sign multisig transactions yet.
+
+### Example 5: Playwright — Launch Wallet and Check State
 
 ```
 User: Launch TronLink and show me the wallet state
 
 AI executes:
-1. tl_launch({ fixture: "default" })
-   → { sessionId: "tl-1741504523", extensionId: "abc...", extensionUrl: "chrome-extension://..." }
+1. tl_launch({})
+   → { sessionId: "tl-1741504523-3f9a1c", extensionId: "abc...", extensionUrl: "chrome-extension://..." }
 
 2. tl_get_state()
-   → { currentScreen: "home", isUnlocked: true, accountAddress: "TXyz...",
-       networkName: "Mainnet", balanceTrx: "100.5" }
+   → { currentScreen: "guide", currentUrl: "chrome-extension://...#/guide", isUnlocked: false }
 ```
 
-### Example 7: Playwright — DApp Interaction
+> The browser starts with a fresh profile, without a wallet: create or import one through the page tools first. `fixture`, `fixtureData` and `startChain` are not supported and a launch that passes them is refused.
+>
+> `tl_get_state` reports the screen and whether the wallet is unlocked. The address, balance and network are usually left out (TronLink's page does not expose them in a way the tool can read): use `tl_chain_get_address` / `tl_chain_get_account` for the account and `tl_describe_screen` for what the page shows.
+>
+> A script passed to `tl_evaluate` that never returns control (a busy loop) freezes its page. The call is answered shortly after its timeout, and later calls are refused with "The page is not responding" until the page answers again; `tl_cleanup` closes the browser.
+
+### Example 6: Playwright — DApp Interaction
 
 ```
 User: Open SunSwap and connect wallet
 
 AI executes:
-1. tl_launch({ fixture: "default" })
+1. tl_launch({})
 2. tl_navigate({ target: "url", url: "https://sunswap.com" })
 3. tl_click({ selector: ".connect-wallet-btn" })
 4. tl_wait_for_notification({ timeout: 30000 })
@@ -662,13 +639,15 @@ Each permission contains:
 2. Create multi-sig transaction (with Permission_id=2)
    └── Transaction specifies active permission
 
-3. Collect signatures
+3. Collect signatures (outside this server — signing multisig transactions is not supported yet)
    ├── Signer A signs → submit to multi-sig service
    └── Signer B signs → submit to multi-sig service
 
 4. Auto-broadcast when threshold reached
    └── Service checks currentWeight >= threshold → broadcast
 ```
+
+What this server covers: step 1 (`tl_chain_setup_multisig`, confirmed in TronLink by the account owner), step 2 (`tl_chain_create_multisig_tx`), and the service side of steps 3–4 (`tl_multisig_*`).
 
 ### Built-in Multi-Sig Flow Recipes
 
@@ -678,7 +657,7 @@ View with `tl_list_flows`:
 |---------|-------------|
 | `multisig_query_auth` | Query address multi-sig permissions (owner/active, thresholds, weights) |
 | `multisig_list_transactions` | List multi-sig transactions (filter by status: pending/success/failed) |
-| `multisig_monitor` | WebSocket real-time monitoring + list current pending transactions |
+| `multisig_monitor` | Connect the WebSocket + list current pending transactions (notifications cannot be read through a tool yet) |
 | `multisig_stop_monitor` | Disconnect WebSocket monitoring |
 | `multisig_submit_tx` | Submit signed transaction to multi-sig service (auto-broadcast on threshold) |
 | `multisig_check` | Full status check: permissions → pending txs → unsigned txs |
@@ -687,14 +666,14 @@ View with `tl_list_flows`:
 
 1. **Keep owner threshold=1**: When setting up multi-sig, keep the owner permission as single-sig (threshold=1) so you can always recover if active signers are unavailable
 2. **Test on testnet first**: Thoroughly test on Nile testnet before operating on Mainnet
-3. **Key safety**: Private keys are encrypted via `@bankofai/agent-wallet` (`local_secure` type). Plain-text keys in env vars are not supported. If you use `tl_wallet_create`, the password is saved to `~/.agent-wallet/runtime_secrets.json`; if you use the manual path, set `AGENT_WALLET_PASSWORD` yourself. Do not delete `runtime_secrets.json` — it is required to decrypt existing auto-created wallets
-4. **Transaction expiration**: Unsigned transactions expire in ~60 seconds — collect all signatures before expiration
+3. **Key safety**: Private keys stay in TronLink and every signature requires your confirmation. Always review the transaction details on the approval page before confirming
+4. **Transaction expiration**: Unsigned transactions returned by `tl_chain_create_multisig_tx` expire in ~60 seconds — collect all signatures before expiration
 
 ---
 
 ## All Available Tools
 
-The server exposes 55+ tools via MCP protocol. Tools are grouped by mode:
+The server exposes 45 tools via MCP protocol. Tools are grouped by mode:
 
 ### Playwright Mode Tools
 
@@ -706,46 +685,55 @@ The server exposes 55+ tools via MCP protocol. Tools are grouped by mode:
 
 **UI Interaction**: `tl_click` / `tl_type` / `tl_wait_for` / `tl_scroll` / `tl_keyboard` / `tl_evaluate`
 
+`tl_click` and `tl_type` act on the element they find when the call starts, once it is ready (visible, enabled, editable), and wait for that at most `timeout` (default 10 seconds) in all. If the client cancels the call meanwhile, or the element is removed or the page navigates at all — to another screen (TronLink's screens: the address after `#`) or another page, also away and back to the same screen, which then holds a new form — nothing is clicked or typed. After a click that changes the screen, wait for the next screen (`tl_wait_for`) before typing into it. A CSS selector listing alternatives (`"#a, #b"`) takes whichever is visible first; a comma in a text selector (`text=Save, then close`) is part of the text. A click is done once it is made: it does not wait for the page it opens; a page still handling it when the time runs out is reported as "it may have taken it", not as nothing done. `tl_type` replaces the field's text in one step (with `clear: false`, it appends to it), then reads the field back — the field typed into, while the page still shows it (whatever else it shows that the selector would find); hidden, the call fails; removed, the field read is the one the call's selector finds afterwards that it did not find before, if there is one alone (a field that was there — another row's — or several new ones — a whole list drawn anew — do not tell which was typed into, and the call fails: a selector that names the row tells best): if the page changed or refused the text (TronLink drops commas from an amount, so `1,5` would be 15; it ignores more decimals than the token has; a page writes it in capitals), the call fails. A plain number that the field shows with thousands separators (`1000` as `1,000`, as TronLink does) counts as typed, and the result says how the field shows it (`fieldShows`): the same number if it is an amount, a changed text if it was an id to keep as typed — that is for the caller to tell. When a call fails this check, the field may hold something all the same: look at it before typing again (with `clear: false` above all, which would add to it once more). Letter case counts, except in an `0x` address (written back with its checksum capitals); spaces around the text do not, nor, in an editable element (`contenteditable`), line breaks and runs of spaces. A script run with `tl_evaluate` cannot be stopped once it has started.
+
 **Screenshot & Clipboard**: `tl_screenshot` / `tl_clipboard`
 
-**Contract Seeding (e2e)**: `tl_seed_contract` / `tl_seed_contracts` / `tl_get_contract_address` / `tl_list_contracts`
+`tl_clipboard` reads the clipboard from a blank page of its own: no page of the browser is allowed to read it. For writing, TronLink's pages need no permission (TronLink's manifest allows it); a web page is allowed to write only while the call runs.
+
+The `transfer_trx` and `transfer_token` flows press "Sign" only if the confirm page shows the transfer that was asked for: the amount and the recipient as they were typed (on the transfer form's two fields, and on no other, `tl_type` notes what it typed — not what the page makes of the field later; the flow takes the note off as it reads it, and starts each transfer by dropping what it kept of the one before), and the asset (TRX with no token contract; for a token, the symbol and contract address of the entry selected). Otherwise nothing is signed — also when the steps are run with `stopOnError: false`: the click on "Sign" takes only the button that check has passed.
+
+The flows find TronLink's buttons and network list by its class names: those of a release build (as published) and of a development build are both known; another build's may differ.
+
+The automated browser starts in English, and so does TronLink in it: the flow recipes find fields and buttons by their English text, so they need TronLink left in English.
+
+`tl_navigate` refuses `swap`: TronLink has no swap screen. Swap with `tl_chain_swap` / `tl_chain_swap_v3`.
 
 **Context**: `tl_set_context` / `tl_get_context`
 
 **Knowledge Store**: `tl_knowledge_last` / `tl_knowledge_search` / `tl_knowledge_summarize` / `tl_knowledge_sessions`
 
-**Batch**: `tl_run_steps`
+**Batch**: `tl_run_steps` — fails (`TL_BATCH_STEP_FAILED`, naming the step) if any step failed; the results of all steps run are in the error's details. The page does one batch at a time, and nothing waits for its turn: a batch sent while another runs (or while a single call acts on the page) is refused at once, with nothing done, and so is a single call that acts on the page (`tl_click`, `tl_type`, `tl_navigate`, `tl_switch_to_tab`, `tl_evaluate`…) sent while a batch runs. A call kept waiting would act on whatever the page had become by then — another record, another screen — so it is for the caller to look at the page and send it again. This holds for batches that use the page — to act on it, but also to read it or wait for something in it (what such a batch tells is then of one page, which no other call switches meanwhile): a batch whose steps only look things up (balances, staking, history) needs no page, and runs alongside anything. Calls that only read the page, and `tl_cleanup`, go on. So does `tl_wait_for_notification` (the batch may be what opens the popup), but it then only reports the popup (`active: false`): the batch keeps its page; switch to the popup with `tl_switch_to_tab` once the batch has ended. A wait the client cancels, or whose popup has closed again, changes nothing either. A call works on one page from start to end: what `tl_describe_screen` tells (state, test ids, accessibility tree) is all of the page that was active when it started, whatever another call switches to meanwhile. If that page closes while it is read (a popup closing itself), or moves on to another screen or address, the call fails rather than tell of two pages: read again. (Read in the very instant it closes, a page may still be told as an empty one.)
 
-**Flow Recipes**: `tl_list_flows` (32 built-in recipes with pre-checks)
+**Accessibility references** (`e1`, `e2`, …) are not reused: each snapshot (`tl_accessibility_snapshot`, `tl_describe_screen`) numbers its elements on from the last, so a reference handed out keeps pointing at its element, whoever looks at the page meanwhile. A reference stands for that very element, in the window the snapshot was taken of: it is refused in another window (after `tl_switch_to_tab`, or once the popup became the active page), and it is not taken for a copy the page makes of the element (a duplicated row) — clicking, typing, or waiting for it (`tl_wait_for`). Elements inside a page's components (open shadow trees) have references like any other. Once the element is gone, the reference finds nothing (the references of the last 10 snapshots are kept).
+
+**Flow Recipes**: `tl_list_flows` (21 built-in recipes with pre-checks)
 
 ### Wallet Management Tools
 
 | Tool | Description |
 |------|-------------|
-| `tl_wallet_list` | List all wallets with IDs, types, active status, and TRON addresses |
-| `tl_wallet_create` | Auto-generate an encrypted wallet and attach it to the running MCP session |
-| `tl_wallet_set_active` | Switch the active wallet by ID (hot-swaps into all capabilities) |
+| `tl_wallet_connect` | Connect to the TronLink browser wallet and return the selected account address and network. Opens the approval page on first use |
 
 ### Direct API Tools
 
-**On-Chain** (requires `agent-wallet` + `TL_TRONGRID_URL`):
+**On-Chain** (requires `TL_TRONGRID_URL`; ✍ marks tools that ask for a confirmation in TronLink):
 
 | Tool | Description |
 |------|-------------|
-| `tl_chain_get_address` | Get TRON address from encrypted agent-wallet |
+| `tl_chain_get_address` | Get the TRON address of the connected TronLink account |
 | `tl_chain_get_account` | Query account: TRX balance, bandwidth, energy, permissions |
-| `tl_chain_get_tokens` | Query TRC10 + TRC20 token balances |
-| `tl_chain_send` | Send TRX, TRC10, or TRC20 tokens |
-| `tl_chain_get_tx` | Get transaction details by txID |
-| `tl_chain_get_history` | Query transaction history with pagination |
-| `tl_chain_stake` | Freeze/unfreeze TRX for bandwidth or energy (Stake 2.0) |
-| `tl_chain_get_staking` | Query staking status: frozen amounts, votes, pending unfreezing |
-| `tl_chain_resource` | Delegate/undelegate bandwidth or energy resources |
-| `tl_chain_swap` | Estimate or execute token swap via SunSwap V2 |
-| `tl_chain_swap_v3` | Estimate or execute token swap via SunSwap V3 SwapRouter |
-| `tl_chain_setup_multisig` | Configure multi-sig permissions (accountPermissionUpdate) |
-| `tl_chain_create_multisig_tx` | Create unsigned multi-sig transaction with permission ID |
-| `tl_chain_sign_multisig_tx` | Sign multi-sig transaction with owner or co-signer wallet |
+| `tl_chain_get_tokens` | List all TRC10 + TRC20 balances (smallest unit). Token metadata is read one token at a time; `decimals: null` with `metadata_unavailable` means it could not be read, not 0. Sends and swaps check the one balance they need themselves |
+| `tl_chain_send` ✍ | Send TRX, TRC10, or TRC20 tokens |
+| `tl_chain_get_tx` | Get transaction details by txID; for a TRC20 transfer (`transfer` or `transferFrom`), also what the recipient received; for a TRC721 `transferFrom`, the item's `token_id` and whether it moved |
+| `tl_chain_get_history` | Query transaction history with pagination: transactions, and TRC20 transfers (not approvals) in `trc20_transfers`, where a TRC721 item's transfer has `token_id` instead of `value` (a token the node could not be asked about keeps `value`, with a `note`; it is asked again next time) |
+| `tl_chain_stake` ✍ | Freeze/unfreeze TRX for bandwidth or energy (Stake 2.0) |
+| `tl_chain_get_staking` | Query staking status: `frozen_*` is what can be unstaked or delegated, `delegated_*` what is delegated to others, `total_frozen_trx` both; votes; unstaking still waiting (what is over is in `can_withdraw_amount_sun`; both worked out from one account record, by the latest block's time, as the chain judges a withdrawal — not this machine's clock; the account is read again if an entry ended while it was looked up. An account with no unstaking takes the account lookup alone) |
+| `tl_chain_resource` ✍ | Delegate/undelegate bandwidth or energy resources (`query` needs no confirmation) |
+| `tl_chain_swap` ✍ | Estimate or execute token swap via SunSwap V2 (`estimate` needs no confirmation) |
+| `tl_chain_swap_v3` ✍ | Estimate or execute token swap via SunSwap V3 SwapRouter (`estimate` needs no confirmation) |
+| `tl_chain_setup_multisig` ✍ | Configure multi-sig permissions (accountPermissionUpdate). Replaces the account's existing permissions: owner becomes this account alone, and the new active permission replaces all others. Not available for witness (super representative) accounts |
+| `tl_chain_create_multisig_tx` | Create unsigned multi-sig transaction with permission ID (not signed by this server) |
 
 **Multi-Signature** (requires multisig service config):
 
@@ -754,20 +742,12 @@ The server exposes 55+ tools via MCP protocol. Tools are grouped by mode:
 | `tl_multisig_query_auth` | Query address multi-sig permissions (thresholds, weights) |
 | `tl_multisig_submit_tx` | Submit signed transaction (auto-broadcast on threshold) |
 | `tl_multisig_list_tx` | Query transaction history (pending/success/failed, signature progress) |
-| `tl_multisig_connect_ws` | Connect WebSocket for real-time pending tx notifications |
+| `tl_multisig_connect_ws` | Connect a WebSocket to the multisig service (its notifications cannot be read through a tool yet — poll `tl_multisig_list_tx`) |
 | `tl_multisig_disconnect_ws` | Disconnect WebSocket listener |
-
-**GasFree** (requires `TL_GASFREE_BASE_URL` + API key):
-
-| Tool | Description |
-|------|-------------|
-| `tl_gasfree_get_account` | Query account eligibility, supported tokens, daily quota |
-| `tl_gasfree_get_transactions` | Query gas-free transaction history with pagination |
-| `tl_gasfree_send` | Send TRC20 token with zero gas fee |
 
 ### Pre-Check Mechanism
 
-All transaction tools automatically perform safety checks before execution:
+All transaction tools automatically perform safety checks before asking for a confirmation:
 
 | Operation | Pre-Check |
 |-----------|-----------|
@@ -775,12 +755,11 @@ All transaction tools automatically perform safety checks before execution:
 | Send TRC20 | Verify sufficient token balance |
 | Stake TRX | Verify available TRX balance |
 | Unstake TRX | Verify sufficient staked amount |
-| Delegate resource | Verify sufficient frozen resources |
+| Delegate resource | Verify some frozen resource of that type exists (the node rejects an amount above it) |
 | Reclaim delegation | Verify active resource delegation exists |
 | Setup multi-sig | Verify TRX balance >= 100 TRX |
 | Create multi-sig tx | Verify multi-sig permissions configured |
 | Swap (V2/V3) | Verify sufficient source token balance |
-| GasFree send | Verify eligibility, token support, daily quota, token balance |
 
 ---
 
@@ -798,26 +777,31 @@ Full implementation of the `ISessionManager` interface:
 | **Screen detection** | URL hash-based detection for 15 TronLink screens |
 | **State extraction** | DOM analysis for TRON address (T-prefix, 34 chars), TRX balance, network |
 | **Tab tracking** | Auto-classify page roles: extension / notification / dapp / other |
+| **Navigation** | `tl_navigate` opens only `http(s)` pages and the extension's own pages; `file:`, `chrome:`, `data:`, `javascript:` and other extensions are refused |
 | **Confirmation handling** | Poll + `waitForEvent('page')` for secondary_popup detection |
 | **Safe cleanup** | Sequentially close Fixture, Chain, MockServer, then browser |
+
+### TronLinkWallet (Direct API Mode)
+
+| Feature | Details |
+|---------|---------|
+| **Signing** | Delegated to the TronLink browser wallet through [`tronlink-signer`](https://github.com/TronLink/mcp-tronlink-signer/tree/main/packages/tronlink-signer); the server receives signatures only |
+| **Approval page** | Local HTTP server bound to `127.0.0.1`, started on first use, stopped with the server |
+| **Account check** | Re-reads the selected account before each signature and refuses a transaction built for a different one |
+| **Timeouts** | 60 seconds to connect, 5 minutes to confirm a signature |
+| **Cancellation** | A cancelled MCP request withdraws its pending confirmation |
 
 ### TronLinkOnChainCapability (Direct API Mode)
 
 | Feature | Details |
 |---------|---------|
 | **API calls** | Direct REST calls to TronGrid full-node API |
-| **Signing** | Encrypted wallet signing via `@bankofai/agent-wallet` |
-| **Address derivation** | Resolved from encrypted wallet |
-| **Supported operations** | Transfer, stake, delegate, swap (V2/V3), multisig setup/create/sign |
-| **Pre-checks** | Balance and permission validation before every transaction |
-
-### TronLinkGasFreeCapability (Direct API Mode)
-
-| Feature | Details |
-|---------|---------|
-| **API calls** | GasFree REST API for zero-gas TRC20 transfers |
-| **Eligibility check** | Validates account, token support, and daily quota before sending |
-| **Signing** | Encrypted wallet signing via `@bankofai/agent-wallet` for GasFree authorization |
+| **Signing** | Through `TronLinkWallet`; the transaction's lifetime is extended before signing so a slow confirmation does not expire it |
+| **Broadcast** | Sent through `TL_TRONGRID_URL`; an unclear result is checked on-chain before it is reported |
+| **Address** | Read from the connected TronLink account, and re-read when the account changes |
+| **Supported operations** | Transfer, stake, delegate, swap (V2/V3), multisig setup/create (multisig signing is not supported yet) |
+| **Swap protection** | Slippage tolerance limited to 0.01%–5% (`TL_SWAP_MAX_SLIPPAGE` raises the ceiling). Swaps are available on mainnet and Nile, where SunSwap is deployed. Quotes and routes come from SunSwap's quote service (`rot.endjgfsv.link` on mainnet, `tnrouter.endjgfsv.link` on Nile); when it is down, swaps and estimates fail with a message that names it. The price impact is reported in percent |
+| **Pre-checks** | Balance and permission checks before each transaction (see [Pre-Check Mechanism](#pre-check-mechanism)); TRC10 transfers are not checked |
 
 ### TronLinkMultiSigCapability (Direct API Mode)
 
@@ -828,14 +812,6 @@ Full implementation of the `ISessionManager` interface:
 | **Transaction list** | REST call to `/multi/list` with pagination and status filtering |
 | **WebSocket** | Real-time `/multi/socket` connection for pending tx notifications |
 | **Auth signing** | Auto-generated HmacSHA256 API signature (sign_version=v1) |
-
-### TronLinkBuildCapability
-
-| Feature | Details |
-|---------|---------|
-| Build command | Calls TronLink project's `npm run build` / `build:prd:chrome` / `build:mv2` |
-| Build detection | Checks output directory for `manifest.json` |
-| Timeout | 5 minutes |
 
 ### TronLinkStateSnapshotCapability
 
@@ -854,24 +830,25 @@ Full implementation of the `ISessionManager` interface:
 mcp-server-tronlink/
 ├── src/
 │   ├── index.ts                    # Entry: parse config, register capabilities, start server
-│   ├── wallet.ts                   # Unified wallet entry (agent-wallet, encrypted-only, guided auto-create)
-│   ├── wallet-tools.ts             # MCP wallet management tools (list, create, switch)
+│   ├── wallet.ts                   # Unified wallet entry (TronLink signing via tronlink-signer)
+│   ├── wallet-tools.ts             # MCP wallet management tools (connect)
 │   ├── session-manager.ts          # TronLinkSessionManager (full ISessionManager implementation)
+│   ├── knowledge-store.ts          # Knowledge store that redacts typed secrets before they are recorded
 │   ├── capabilities/
-│   │   ├── build.ts                # TronLinkBuildCapability (webpack build)
 │   │   ├── state-snapshot.ts       # TronLinkStateSnapshotCapability (UI state extraction)
 │   │   ├── multisig.ts             # TronLinkMultiSigCapability (multi-sig REST + WebSocket)
-│   │   ├── on-chain.ts             # TronLinkOnChainCapability (14 on-chain operations)
-│   │   ├── gasfree.ts              # TronLinkGasFreeCapability (gas-free transfers)
-│   │   └── tron-crypto.ts          # TRON crypto utils (address derivation, signing, Base58)
+│   │   ├── on-chain.ts             # TronLinkOnChainCapability (on-chain operations)
+│   │   ├── http.ts                 # fetch with a request timeout
+│   │   ├── gasfree.ts              # TronLinkGasFreeCapability (not wired up yet: GasFree is not supported)
+│   │   └── tron-crypto.ts          # TRON encoding utils (Base58 addresses, transaction expiration)
 │   └── flows/
-│       ├── index.ts                # Flow registration entry (32 built-in recipes)
-│       ├── import-wallet.ts        # Import wallet flow (disabled — violates encrypted-only policy)
+│       ├── index.ts                # Flow registration entry (21 built-in recipes)
+│       ├── params.ts               # Notes appended to flow parameter descriptions
 │       ├── switch-network.ts       # Switch network / enable testnet
 │       ├── transfer-trx.ts         # TRX / TRC20 transfer flows
 │       ├── multisig.ts             # Multi-sig flows (6 recipes)
-│       ├── onchain.ts              # On-chain flows (11 recipes with pre-checks)
-│       └── gasfree.ts              # GasFree flows (3 recipes)
+│       └── onchain.ts              # On-chain flows (11 recipes with pre-checks)
+├── test/                           # Unit tests (node:test, run against the build)
 ├── .env.example                    # Environment variable reference (documentation only)
 ├── package.json
 ├── tsconfig.json
@@ -880,10 +857,55 @@ mcp-server-tronlink/
 
 ---
 
+## Security Model
+
+| Area | What the server does |
+|------|----------------------|
+| **Keys** | Holds none. No private key, mnemonic, or wallet password is configured or stored, and the `tl_chain_*` / `tl_multisig_*` tools take none. There is deliberately no "import wallet" flow. (The automated browser is different — see below.) |
+| **Signing** | Every transaction of the `tl_chain_*` tools is shown to you on the approval page and confirmed in your TronLink. Through these tools an agent cannot move funds on its own. |
+| **Approval page** | Served on `127.0.0.1` only, with host/origin checks and a per-session token. |
+| **Swaps** | Slippage tolerance is bounded (see `TL_SWAP_MAX_SLIPPAGE`). |
+| **Browser automation** | `tl_navigate` cannot open local files or browser-internal pages. |
+| **Tool inputs** | Validated against the tool schemas (fields a tool does not declare are refused), then checked strictly: recipients must be base58 TRON addresses (`T…`) with a valid checksum (hex and EVM `0x…` addresses are refused), amounts must be positive and are never rounded (TRX allows at most 6 decimals; token amounts must be whole numbers), swap fee tiers must exist, and a swap is not sent if its route quotes no output. For transfers and swaps all of this happens before the wallet is asked anything; staking, delegation and the multisig tools connect to the wallet first (to check balances) and validate after that — still before anything is signed. |
+| **Network requests** | Every request to TronGrid, the SunSwap quote service and the multisig service times out after 30 seconds, so a stuck node cannot hang a tool call. |
+| **Dependencies** | `npm audit` reports zod 3 (GHSA-mrhx-c7xc-m3w5: validating a huge array can exhaust memory). Only zod 4.6.6 is fixed, and `@tronlink/tronlink-mcp-core` is built on zod 3 (forcing zod 4 empties every tool's input schema). Here zod validates only the tool arguments of your own MCP client, over stdio — not any network input — and a batch's steps are counted before they are validated; at worst a client could make this server's own process run out of memory. |
+| **Recorded tool calls** | Typed text, clipboard text, scripts, secret-named fields, and values that look like keys or recovery phrases are redacted before a step is written to disk — also where an error message or page observation quotes them; step files are readable only by you. |
+
+Things to keep in mind:
+
+- **The automated browser is not behind the approval page.** `tl_launch` starts a separate browser with its own TronLink, in a fresh profile. A wallet created or imported there is operated by the agent directly: it types the password (`tl_type`), and it can press "Sign" itself (the `transfer_trx` flow does). Nothing asks you first. Only use throwaway wallets with test funds in it.
+- **Review what you confirm.** The approval page and TronLink show what is being signed — the confirmation is the safeguard, so read it.
+- **Token approvals cover one swap.** Selling a token through a swap approves the router for exactly the amount being sold, as its own confirmation — usually once per swap.
+- **Amounts use different units.** `tl_chain_send` takes TRX in TRX but TRC10/TRC20 tokens in their smallest unit; swaps take every amount in the smallest unit. Check the amount on the approval page before confirming.
+- **Tool calls and screenshots are kept on disk.** The knowledge store writes (redacted) tool calls to `test-artifacts/llm-knowledge/` under the working directory, and screenshots to `test-artifacts/screenshots/`. Screenshots are not redacted — a screen showing a recovery phrase is stored as shown. Use throwaway wallets in the automated browser and keep that directory out of version control.
+- **Service credentials** (`TL_MULTISIG_SECRET_KEY`, `TL_TRONGRID_API_KEY`) live in your MCP client configuration; protect that file accordingly.
+
+---
+
+## Development
+
+```bash
+npm install
+npm run build   # compile to dist/
+npm test        # build, then run the unit tests in test/
+```
+
+The tests use Node's built-in test runner and need no wallet or network access. A few of them (the flows' page scripts) run in Playwright's Chromium, and are skipped where it is not installed.
+
+---
+
 ## Current Limitations
 
+- **A person must confirm transactions**: signing cannot run unattended (CI, headless hosts). Read-only tools are unaffected
+- **Multisig signing not supported**: multisig transactions can be created and submitted, but not signed, by this server
+- **V3 swaps from TRX show raw call data on the approval page**: they are sent as `multicall(exactInputSingle, refundETH)` so that unspent TRX is refunded in the same transaction, and the approval page cannot decode the calls inside a multicall yet — it shows the TRX amount and the encoded data, not the minimum output. Check the quote with `action: "estimate"` first
+- **Unsettled transactions are not remembered across restarts**: a transaction is refused while an earlier one of the same server process has no outcome yet; after a restart that is forgotten. If a call reported an unknown outcome, look the transaction up by txID before sending another
+- **Transfer memos not supported**: `tl_chain_send` refuses a non-empty `memo` rather than sending the transfer without it
+- **GasFree not supported**: the `tl_gasfree_*` tools are hidden until the server signs GasFree API requests and TIP-712 permits
+- **Confirmations appear in a browser tab**: if the approval page is already open in a background tab, a new request does not bring it to the front — switch to it to confirm
 - **Chrome extension only**: Currently supports Chrome desktop TronLink extension; mobile support planned
 - **DOM dependency**: State extraction relies on TronLink UI DOM structure; UI refactors may require adaptation
+- **`tl_wait_for` looks at the first element a selector matches**: where a page keeps two of a kind and shows one (a desktop and a mobile field), a selector that matches the hidden one first waits until it times out — name the visible one (`tl_click` and `tl_type` take the first that is visible)
 - **No data-testid**: TronLink extension does not use data-testid attributes; relies on accessibility tree and CSS selectors
 - **Headed mode recommended**: Chrome extensions may have compatibility issues in headless mode
 
@@ -892,6 +914,7 @@ mcp-server-tronlink/
 ## Requirements
 
 - **Node.js** 24.22.3
+- **TronLink extension** installed in your default browser — needed for any tool that signs or reads your own address
 - **Playwright** >= 1.49 (with Chromium) — only needed for Playwright mode
 - **Built TronLink extension** (`dist/` with `manifest.json`) — only needed for Playwright mode
 

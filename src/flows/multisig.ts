@@ -1,4 +1,5 @@
 import type { FlowRecipe } from '@tronlink/tronlink-mcp-core';
+import { NUMBER_PARAM, OBJECT_PARAM, OPTIONAL_PARAM } from './params.js';
 
 /**
  * Flow recipe: Query multisig permissions for an address.
@@ -64,14 +65,14 @@ export const multisigListTransactionsFlow: FlowRecipe = {
     {
       name: 'state',
       description:
-        'Transaction state filter: 0=processing, 1=success, 2=failed, 255=all',
+        `Transaction state filter: 0=processing, 1=success, 2=failed, 255=all${NUMBER_PARAM}${OPTIONAL_PARAM}`,
       required: false,
       default: '255',
       example: '0',
     },
     {
       name: 'limit',
-      description: 'Number of transactions to return (max 100)',
+      description: `Number of transactions to return (max 100)${NUMBER_PARAM}${OPTIONAL_PARAM}`,
       required: false,
       default: '20',
       example: '10',
@@ -86,7 +87,7 @@ export const multisigListTransactionsFlow: FlowRecipe = {
         limit: '{{limit}}',
       },
       description:
-        'List multisig transactions: returns total count, transactions with hash, ' +
+        'List multisig transactions: returns the count on this page (total), the number that match (rangeTotal), transactions with hash, ' +
         'contractType, threshold, currentWeight, state, and signatureProgress array',
     },
   ],
@@ -103,8 +104,8 @@ export const multisigMonitorFlow: FlowRecipe = {
   id: 'multisig_monitor',
   name: 'Monitor Multisig Transactions',
   description:
-    'Connect WebSocket for real-time pending multisig transaction notifications, ' +
-    'then list current pending transactions. Use multisig_stop_monitor to disconnect.',
+    'Connect the multisig WebSocket, then list current pending transactions. The WebSocket\'s notifications cannot ' +
+    'be read through a tool yet: run the list step again to see new ones. Use multisig_stop_monitor to disconnect.',
   context: 'both',
   preconditions: [
     'MultiSig capability is configured',
@@ -186,7 +187,7 @@ export const multisigSubmitTxFlow: FlowRecipe = {
       name: 'transaction',
       description:
         'Signed transaction object with raw_data (ref_block_bytes, ref_block_hash, ' +
-        'expiration, contract array, timestamp, fee_limit) and signature array',
+        `expiration, contract array, timestamp, fee_limit) and signature array${OBJECT_PARAM}`,
       required: true,
       example: '{"raw_data":{...},"signature":["hex..."]}',
     },
@@ -247,7 +248,6 @@ export const multisigCheckFlow: FlowRecipe = {
       tool: 'multisig_list_tx',
       input: { address: '{{address}}', state: 0, is_sign: false, limit: 10 },
       description: 'List pending transactions NOT yet signed by this address',
-      optional: true,
     },
   ],
   tags: ['multisig', 'check', 'status', 'permissions', 'pending'],

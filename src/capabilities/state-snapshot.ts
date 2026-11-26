@@ -5,6 +5,9 @@ import type {
   StateSnapshot,
 } from '@tronlink/tronlink-mcp-core';
 
+/** Screens shown while there is no wallet yet, or while it is locked. */
+const NO_WALLET_SCREENS = ['guide', 'create_wallet', 'import_wallet', 'user_agreement', 'login'];
+
 /**
  * State snapshot capability for TronLink extension.
  * Detects the current screen and extracts wallet state from the UI.
@@ -20,8 +23,18 @@ export class TronLinkStateSnapshotCapability implements StateSnapshotCapability 
       isUnlocked: false,
     };
 
+    // The wallet's state is read from the wallet's own page — the active one,
+    // or another one that is open. A web page's text (an address, "999 TRX",
+    // a network name) says nothing about the wallet.
+    const isWalletPage = (p: Page) => !p.isClosed() && p.url().startsWith('chrome-extension://') && !p.url().includes('secondary_popup');
+    const walletPage = isWalletPage(page) ? page : page.context().pages().find(isWalletPage);
+    if (!walletPage) return snapshot;
+    // Before a wallet exists there is no password field either: that is not "unlocked"
+    const walletScreen = await this.detectCurrentScreen(walletPage);
+    const hasWallet = !NO_WALLET_SCREENS.includes(walletScreen);
+
     try {
-      const state = await page.evaluate(() => {
+      const state = await walletPage.evaluate(() => {
         const root = document.getElementById('root');
         const isLoaded = !!(root && root.children.length > 0);
         const hasPasswordInput =
@@ -84,7 +97,7 @@ export class TronLinkStateSnapshotCapability implements StateSnapshotCapability 
       });
 
       snapshot.isUnlocked =
-        state.isLoaded && !state.hasPasswordInput;
+        hasWallet && state.isLoaded && !state.hasPasswordInput;
       if (state.address) snapshot.accountAddress = state.address;
       if (state.balance) snapshot.balanceTrx = state.balance;
       if (state.network) snapshot.networkName = state.network;
@@ -98,8 +111,16 @@ export class TronLinkStateSnapshotCapability implements StateSnapshotCapability 
   async detectCurrentScreen(page: Page): Promise<string> {
     const url = page.url();
 
+    // Screens are TronLink's own pages; a web page's URL (or its password field)
+    // must not be reported as the wallet's sign or login screen. Only TronLink
+    // is loaded into the browser, so any extension page is TronLink's.
+    if (!url.startsWith('chrome-extension://')) return 'unknown';
+
     if (url.includes('#/home')) return 'home';
+    if (url.includes('#/guide')) return 'guide';
     if (url.includes('#/login')) return 'login';
+    // Before settings: node management is one of its pages
+    if (url.includes('/node_management')) return 'node_management';
     if (url.includes('#/settings')) return 'settings';
     if (url.includes('#/transfer')) return 'send';
     if (url.includes('#/receive')) return 'receive';
@@ -107,7 +128,6 @@ export class TronLinkStateSnapshotCapability implements StateSnapshotCapability 
     if (url.includes('#/broadcast')) return 'broadcast';
     if (url.includes('#/assets_management')) return 'assets';
     if (url.includes('#/address_book')) return 'address_book';
-    if (url.includes('#/node_management')) return 'node_management';
     if (url.includes('#/dapp_list')) return 'dapp_list';
     if (url.includes('#/create_wallet')) return 'create_wallet';
     if (url.includes('#/import_wallet')) return 'import_wallet';

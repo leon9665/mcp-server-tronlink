@@ -1,4 +1,7 @@
 import * as crypto from 'node:crypto';
+import type { WebSocket as WsSocket } from 'ws';
+import { fetchWithTimeout } from './http.js';
+import { assertTronAddress } from './tron-crypto.js';
 import type {
   MultiSigCapability,
   MultiSigAuthResult,
@@ -8,8 +11,9 @@ import type {
   MultiSigListResult,
   MultiSigTransactionDetail,
 } from '@tronlink/tronlink-mcp-core';
-import type { Wallet } from '@bankofai/agent-wallet';
-import { signTransaction as signTxWithWallet } from '../wallet.js';
+
+/** How long a multisig WebSocket may take to connect. */
+const WS_CONNECT_TIMEOUT_MS = 15_000;
 
 export interface MultiSigConfig {
   /** API base URL (e.g. https://apinile.walletadapter.org) */
@@ -20,39 +24,17 @@ export interface MultiSigConfig {
   secretKey: string;
   /** Channel / project name */
   channel: string;
-
-  // ── TronGrid (on-chain operations) ──────────────
-  /** TronGrid full node URL (e.g. https://nile.trongrid.io) */
-  tronGridUrl?: string;
-  /** TronGrid API key (optional for testnet, required for mainnet) */
-  tronGridApiKey?: string;
-
-  // ── Wallet instances for signing ────────────────
-  /** Owner wallet for signing (e.g. permission updates) */
-  ownerWallet?: Wallet;
-  /** Co-signer wallet for multisig signing */
-  cosignerWallet?: Wallet;
+  /** How long to wait for the WebSocket to connect (default 15 s) */
+  wsConnectTimeoutMs?: number;
 }
 
-/** Result of setting up multisig permissions on-chain */
-export interface SetupPermissionsResult {
-  success: boolean;
-  txId?: string;
-  error?: string;
-}
-
-/** Result of creating an unsigned transaction */
-export interface CreateTransactionResult {
-  success: boolean;
-  transaction?: Record<string, unknown>;
-  error?: string;
-}
-
-/** Result of broadcasting a signed transaction */
-export interface BroadcastResult {
-  success: boolean;
-  txId?: string;
-  error?: string;
+/** The service answers HTTP 200 for its own errors too: `code` 0 is the only success. */
+function serviceResult<T>(body: unknown): T {
+  const { code, message } = (body ?? {}) as { code?: unknown; message?: unknown };
+  if (code !== 0) {
+    throw new Error(`Multisig service error ${String(code)}: ${String(message ?? 'no message')}`);
+  }
+  return body as T;
 }
 
 function generateUUID(): string {
@@ -96,43 +78,21 @@ function generateAuthParams(
 
 /**
  * TronLink Multi-Signature capability implementation.
- * Wraps the TRON multi-signature service API (REST + WebSocket)
- * and provides on-chain helpers for multisig setup via TronGrid.
+ * Wraps the TRON multi-signature service API (REST + WebSocket).
  */
 export class TronLinkMultiSigCapability implements MultiSigCapability {
   private config: MultiSigConfig;
-  private ws: WebSocket | undefined;
+  private ws: WsSocket | undefined;
   private wsConnected = false;
 
   constructor(config: MultiSigConfig) {
     this.config = config;
   }
 
-  /** Get TronGrid config (for tool handlers to check availability) */
-  getTronGridUrl(): string | undefined {
-    return this.config.tronGridUrl;
-  }
-
-  getOwnerWallet(): Wallet | undefined {
-    return this.config.ownerWallet;
-  }
-
-  getCosignerWallet(): Wallet | undefined {
-    return this.config.cosignerWallet;
-  }
-
-  /** Replace wallet references for hot-swap. */
-  swapWallets(ownerWallet?: Wallet, cosignerWallet?: Wallet): void {
-    this.config = {
-      ...this.config,
-      ownerWallet: ownerWallet ?? this.config.ownerWallet,
-      cosignerWallet: cosignerWallet ?? this.config.cosignerWallet,
-    };
-  }
-
   // ── Multisig Service API (walletadapter.org) ────────────
 
   async queryAuth(address: string): Promise<MultiSigAuthResult> {
+    assertTronAddress('address', address);
     const path = '/multi/auth';
     const authParams = generateAuthParams(
       'GET', path, address,
@@ -143,14 +103,15 @@ export class TronLinkMultiSigCapability implements MultiSigCapability {
       .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
       .join('&');
 
-    const resp = await fetch(`${this.config.baseURL}${path}?${qs}`);
+    const resp = await fetchWithTimeout(`Multisig service GET ${path}`, `${this.config.baseURL}${path}?${qs}`);
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status}: ${resp.statusText}`);
     }
-    return (await resp.json()) as MultiSigAuthResult;
+    return serviceResult<MultiSigAuthResult>(await resp.json());
   }
 
   async submitTransaction(params: MultiSigSubmitParams): Promise<MultiSigSubmitResult> {
+    assertTronAddress('address', params.address);
     const path = '/multi/transaction';
     const authParams = generateAuthParams(
       'POST', path, params.address,
@@ -167,7 +128,7 @@ export class TronLinkMultiSigCapability implements MultiSigCapability {
       expire_time: params.expire_time ?? (Date.now() + 24 * 60 * 60 * 1000),
     };
 
-    const resp = await fetch(`${this.config.baseURL}${path}?${qs}`, {
+    const resp = await fetchWithTimeout(`Multisig service POST ${path}`, `${this.config.baseURL}${path}?${qs}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -176,10 +137,11 @@ export class TronLinkMultiSigCapability implements MultiSigCapability {
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status}: ${resp.statusText}`);
     }
-    return (await resp.json()) as MultiSigSubmitResult;
+    return serviceResult<MultiSigSubmitResult>(await resp.json());
   }
 
   async queryTransactionList(params: MultiSigListParams): Promise<MultiSigListResult> {
+    assertTronAddress('address', params.address);
     const path = '/multi/list';
     const authParams = generateAuthParams(
       'GET', path, params.address,
@@ -201,20 +163,26 @@ export class TronLinkMultiSigCapability implements MultiSigCapability {
       .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`)
       .join('&');
 
-    const resp = await fetch(`${this.config.baseURL}${path}?${qs}`);
+    const resp = await fetchWithTimeout(`Multisig service GET ${path}`, `${this.config.baseURL}${path}?${qs}`);
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status}: ${resp.statusText}`);
     }
-    return (await resp.json()) as MultiSigListResult;
+    return serviceResult<MultiSigListResult>(await resp.json());
   }
 
   async connectWebSocket(
     address: string,
     onTransaction: (tx: MultiSigTransactionDetail | MultiSigTransactionDetail[]) => void,
   ): Promise<void> {
+    assertTronAddress('address', address);
     // Dynamic import of ws for Node.js
     const { default: WebSocket } = await import('ws');
 
+    // Replace any previous connection — including one that is still connecting,
+    // which would otherwise be left open with nothing referring to it
+    this.disconnectWebSocket();
+
+    const timeoutMs = this.config.wsConnectTimeoutMs ?? WS_CONNECT_TIMEOUT_MS;
     return new Promise((resolve, reject) => {
       const wsUrl = this.config.baseURL.replace(/^http/, 'ws') + '/multi/socket';
       const authParams = generateAuthParams(
@@ -227,9 +195,34 @@ export class TronLinkMultiSigCapability implements MultiSigCapability {
         .join('&');
 
       const fullUrl = `${wsUrl}?${qs}`;
-      const ws = new WebSocket(fullUrl);
+      const ws = new WebSocket(fullUrl, { handshakeTimeout: timeoutMs });
+      this.ws = ws;
+
+      let settled = false;
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this.ws === ws) {
+          this.ws = undefined;
+          this.wsConnected = false;
+        }
+        ws.terminate();
+        reject(err);
+      };
+      // Also covers a stalled DNS lookup, which the handshake timeout does not
+      const timer = setTimeout(
+        () => fail(new Error(`Multisig WebSocket did not connect within ${timeoutMs / 1000} seconds`)),
+        timeoutMs,
+      );
 
       ws.on('open', () => {
+        if (this.ws !== ws) {
+          fail(new Error('Multisig WebSocket was replaced by a newer connection'));
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
         ws.send(JSON.stringify({ address, version: 'v1' }));
         this.wsConnected = true;
         resolve();
@@ -247,227 +240,31 @@ export class TronLinkMultiSigCapability implements MultiSigCapability {
       });
 
       ws.on('error', (err: Error) => {
-        this.wsConnected = false;
-        reject(err);
+        if (!settled) fail(err);
+        else if (this.ws === ws) this.wsConnected = false;
       });
 
+      // Events of a socket that has since been replaced must not touch the
+      // state of the current one
       ws.on('close', () => {
-        this.wsConnected = false;
+        if (!settled) {
+          fail(new Error('Multisig WebSocket closed before it connected'));
+        } else if (this.ws === ws) {
+          this.ws = undefined;
+          this.wsConnected = false;
+        }
       });
-
-      // Store for later disconnect (cast to any to store ws instance)
-      this.ws = ws as unknown as WebSocket;
     });
   }
 
   disconnectWebSocket(): void {
-    if (this.ws) {
-      (this.ws as any).close();
-      this.ws = undefined;
-      this.wsConnected = false;
-    }
+    const ws = this.ws;
+    this.ws = undefined;
+    this.wsConnected = false;
+    ws?.close();
   }
 
   isWebSocketConnected(): boolean {
     return this.wsConnected;
-  }
-
-  // ── TronGrid on-chain helpers ───────────────────────────
-
-  /**
-   * Make a TronGrid API call.
-   * @throws if TronGrid URL is not configured.
-   */
-  private async tronGridPost(
-    apiPath: string,
-    body: Record<string, unknown>,
-  ): Promise<Record<string, unknown>> {
-    if (!this.config.tronGridUrl) {
-      throw new Error(
-        'TronGrid URL not configured. Set TL_TRONGRID_URL (e.g. https://nile.trongrid.io)',
-      );
-    }
-
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    if (this.config.tronGridApiKey) {
-      headers['TRON-PRO-API-KEY'] = this.config.tronGridApiKey;
-    }
-
-    const resp = await fetch(`${this.config.tronGridUrl}${apiPath}`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-    });
-
-    if (!resp.ok) {
-      throw new Error(`TronGrid HTTP ${resp.status}: ${resp.statusText}`);
-    }
-
-    return (await resp.json()) as Record<string, unknown>;
-  }
-
-  /**
-   * Set up multisig permissions on an account via accountPermissionUpdate.
-   * Requires ownerKey to sign the permission update transaction.
-   *
-   * @param ownerAddress - The account to update permissions on
-   * @param cosignerAddress - The co-signer address to add
-   * @param threshold - Required signature weight (default: 2)
-   */
-  async setupPermissions(
-    ownerAddress: string,
-    cosignerAddress: string,
-    threshold = 2,
-  ): Promise<SetupPermissionsResult> {
-    if (!this.config.ownerWallet) {
-      return { success: false, error: 'Owner wallet not configured' };
-    }
-
-    try {
-      // Step 1: Create accountPermissionUpdate transaction
-      const unsignedTx = await this.tronGridPost(
-        '/wallet/accountpermissionupdate',
-        {
-          owner_address: ownerAddress,
-          owner: {
-            type: 0,
-            permission_name: 'owner',
-            threshold: 1,
-            keys: [{ address: ownerAddress, weight: 1 }],
-          },
-          actives: [
-            {
-              type: 2,
-              permission_name: 'active0',
-              threshold,
-              operations:
-                '7fff1fc0033e0000000000000000000000000000000000000000000000000000',
-              keys: [
-                { address: ownerAddress, weight: 1 },
-                { address: cosignerAddress, weight: 1 },
-              ],
-            },
-          ],
-          visible: true,
-        },
-      );
-
-      if (unsignedTx.Error) {
-        return { success: false, error: String(unsignedTx.Error) };
-      }
-
-      // Step 2: Sign with owner wallet
-      const signedTx = await signTxWithWallet(
-        this.config.ownerWallet,
-        unsignedTx as Record<string, unknown>,
-      );
-
-      // Step 3: Broadcast
-      const result = await this.broadcastTransaction(signedTx);
-      return result;
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-  }
-
-  /**
-   * Create an unsigned TRX transfer transaction that requires multisig.
-   * Uses Permission_id=2 (active permission).
-   */
-  async createMultisigTransfer(
-    fromAddress: string,
-    toAddress: string,
-    amountSun: number,
-    permissionId = 2,
-  ): Promise<CreateTransactionResult> {
-    try {
-      const tx = await this.tronGridPost('/wallet/createtransaction', {
-        owner_address: fromAddress,
-        to_address: toAddress,
-        amount: amountSun,
-        Permission_id: permissionId,
-        visible: true,
-      });
-
-      if (tx.Error) {
-        return { success: false, error: String(tx.Error) };
-      }
-
-      return { success: true, transaction: tx };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-  }
-
-  /**
-   * Sign a transaction with a wallet instance.
-   */
-  async signWithWallet(
-    transaction: Record<string, unknown>,
-    wallet: Wallet,
-  ): Promise<Record<string, unknown>> {
-    // Sign a clean copy to get the new signature
-    const cleanTx = { ...transaction, signature: undefined };
-    const signedTx = await signTxWithWallet(wallet, cleanTx);
-    const newSignature = (signedTx.signature as string[])[0];
-
-    // Append to existing signatures
-    const existingSignatures = (transaction.signature as string[]) || [];
-    return {
-      ...transaction,
-      signature: [...existingSignatures, newSignature],
-    };
-  }
-
-  /**
-   * Broadcast a signed transaction to the TRON network via TronGrid.
-   */
-  async broadcastTransaction(
-    signedTx: Record<string, unknown>,
-  ): Promise<BroadcastResult> {
-    try {
-      const result = await this.tronGridPost(
-        '/wallet/broadcasttransaction',
-        signedTx,
-      );
-
-      if (result.result === true) {
-        return {
-          success: true,
-          txId: (result.txid as string) || (signedTx.txID as string),
-        };
-      }
-      return {
-        success: false,
-        error: String(
-          result.message || result.Error || 'Broadcast failed',
-        ),
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-  }
-
-  /**
-   * Get account info from TronGrid (balance, permissions, etc.)
-   */
-  async getAccountInfo(
-    address: string,
-  ): Promise<Record<string, unknown>> {
-    return this.tronGridPost('/wallet/getaccount', {
-      address,
-      visible: true,
-    });
   }
 }

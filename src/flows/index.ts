@@ -1,6 +1,6 @@
 import { getFlowRegistry } from '@tronlink/tronlink-mcp-core';
-// NOTE: importWalletFlow removed — it passes a private key through the MCP
-// call chain into the browser, which violates the encrypted-wallet-only policy.
+// NOTE: there is deliberately no "import wallet" flow — it would pass a private
+// key through the MCP call chain. Keys are only ever handled inside TronLink.
 import {
   switchNetworkFlow,
   enableTestNetworksFlow,
@@ -27,11 +27,6 @@ import {
   chainCreateMultisigTxFlow,
   chainSwapV3Flow,
 } from './onchain.js';
-import {
-  gasfreeCheckAccountFlow,
-  gasfreeTransactionHistoryFlow,
-  gasfreeSendFlow,
-} from './gasfree.js';
 
 /**
  * All built-in flow recipes for TronLink MCP Server.
@@ -60,10 +55,6 @@ export const builtinFlows = [
   chainSetupMultisigFlow,
   chainCreateMultisigTxFlow,
   chainSwapV3Flow,
-  // GasFree flows
-  gasfreeCheckAccountFlow,
-  gasfreeTransactionHistoryFlow,
-  gasfreeSendFlow,
 ];
 
 /**
@@ -97,7 +88,4 @@ export {
   chainSetupMultisigFlow,
   chainCreateMultisigTxFlow,
   chainSwapV3Flow,
-  gasfreeCheckAccountFlow,
-  gasfreeTransactionHistoryFlow,
-  gasfreeSendFlow,
 };

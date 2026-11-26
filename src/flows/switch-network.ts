@@ -1,5 +1,26 @@
 import type { FlowRecipe } from '@tronlink/tronlink-mcp-core';
 
+// TronLink's class names are hashes in a release build, and
+// "…<File>-m__<name>" in a development build: both are looked for.
+const NETWORK_BADGE = 'div:is(.sRlc9DB6WxWEc__c2Yag, [class*="NetworkBadge-m__networkBadge"])';
+
+/** Click the chain's logo in the home page's header: it opens the network list (#/switch_network). */
+const openNetworkList = {
+  tool: 'evaluate',
+  input: {
+    // The home page draws its header a moment after it shows
+    script:
+      'new Promise((resolve, reject) => { const started = Date.now(); const look = () => { ' +
+      `const el = document.querySelector('${NETWORK_BADGE}'); if (el) { el.click(); return resolve('clicked network selector'); } ` +
+      "if (Date.now() - started > 10000) return reject(new Error('network selector not found')); " +
+      'setTimeout(look, 200); }; look(); })',
+  },
+  description: 'Click network selector icon in the header bar',
+};
+
+/** The list's entry for the network in use (TronLink's networkItem with netActive). */
+const NETWORK_IN_USE = 'div:is(.nhOgUeSR30PLPSHcRrIJ, [class*="SwitchNetworkPage-m__networkItem"]):is(.awqP0xNoncPEIDytXxZP, [class*="SwitchNetworkPage-m__netActive"])';
+
 /**
  * Flow recipe: Switch TronLink to a different TRON network.
  *
@@ -36,23 +57,57 @@ export const switchNetworkFlow: FlowRecipe = {
       input: { target: 'home' },
       description: 'Navigate to home page',
     },
+    openNetworkList,
     {
-      tool: 'evaluate',
-      input: {
-        script:
-          "const el = document.querySelector('div.sRlc9DB6WxWEc__c2Yag'); if (el) { el.click(); 'clicked network selector'; } else { 'not found'; }",
-      },
-      description:
-        'Click network selector icon in the header bar',
+      tool: 'wait_for',
+      input: { selector: 'text="{{networkName}}"', state: 'visible', timeout: 10000 },
+      description: 'Wait for the network list (#/switch_network, loaded on first use) to show the network',
+    },
+    {
+      tool: 'click',
+      // A text selector, not a script: the name is not run as code
+      input: { selector: 'text="{{networkName}}"' },
+      description: 'Select the target network',
     },
     {
       tool: 'evaluate',
       input: {
+        // TronLink goes back to the home page once it has switched; it stays
+        // on the list if the switch failed, and asks for the password if the
+        // wallet locked meanwhile
         script:
-          "new Promise(r => setTimeout(r, 500)).then(() => { const all = Array.from(document.querySelectorAll('*')); const el = all.find(e => e.textContent.trim() === '{{networkName}}' && e.children.length === 0); if (el) { el.click(); 'selected {{networkName}}'; } else { 'not found: ' + document.querySelector('#root')?.innerText?.substring(0, 500); } })",
+          'new Promise((resolve, reject) => { const started = Date.now(); const look = () => { ' +
+          "if (location.hash.startsWith('#/home')) return resolve('switched'); " +
+          "if (Date.now() - started > 10000) return reject(new Error('TronLink did not switch the network: it shows ' + location.hash + ' (the network list, if the switch failed; the login page, if the wallet locked). Do not go on as if it had')); " +
+          'setTimeout(look, 200); }; look(); })',
       },
-      description:
-        'Wait for network list to render, then select target network',
+      description: 'Wait for TronLink to go back to the home page, as it does once it has switched',
+    },
+    // The home page also comes back without a switch (its "back" arrow), and
+    // shows only the chain's logo: the list, opened again, marks the network in use
+    openNetworkList,
+    {
+      tool: 'evaluate',
+      input: {
+        script:
+          'new Promise((resolve, reject) => { const started = Date.now(); const look = () => { ' +
+          `const active = document.querySelector('${NETWORK_IN_USE}'); ` +
+          "if (active) return resolve('TronLink is on ' + active.textContent.trim()); " +
+          "if (Date.now() - started > 10000) return reject(new Error('The network list did not show which network TronLink is on: do not go on as if it had switched')); " +
+          'setTimeout(look, 200); }; look(); })',
+      },
+      description: 'Wait for the network list to show the network in use',
+    },
+    {
+      tool: 'wait_for',
+      // A text selector, not a script: the name is not run as code
+      input: { selector: `${NETWORK_IN_USE} >> text="{{networkName}}"`, state: 'visible', timeout: 2000 },
+      description: 'Check that the network in use is the one asked for. If this step fails, TronLink did not switch: do not go on as if it had',
+    },
+    {
+      tool: 'navigate',
+      input: { target: 'home' },
+      description: 'Go back to the home page',
     },
   ],
   tags: ['network', 'settings', 'switch', 'nile', 'shasta', 'mainnet'],
@@ -80,18 +135,31 @@ export const enableTestNetworksFlow: FlowRecipe = {
     {
       tool: 'evaluate',
       input: {
+        // The settings page loads on first use
         script:
-          "const all = Array.from(document.querySelectorAll('*')); const el = all.find(e => e.textContent.trim() === 'Networks' && e.children.length === 0); if (el) { el.click(); 'clicked'; } else { 'not found'; }",
+          'new Promise((resolve, reject) => { const started = Date.now(); const look = () => { ' +
+          "const el = Array.from(document.querySelectorAll('*')).find(e => e.textContent.trim() === 'Networks' && e.children.length === 0); " +
+          "if (el) { el.click(); return resolve('clicked'); } " +
+          "if (Date.now() - started > 10000) return reject(new Error('Networks option not found')); " +
+          'setTimeout(look, 200); }; look(); })',
       },
       description: 'Click "Networks" option',
     },
     {
       tool: 'evaluate',
       input: {
+        // The switch turns on through TronLink's background, a moment after the click
         script:
-          "const all = Array.from(document.querySelectorAll('*')); const el = all.find(e => e.textContent.trim() === 'Show Test Networks' && e.children.length === 0); if (el) { const parent = el.parentElement; const sw = parent.querySelector('[class*=\"switch\"], [class*=\"toggle\"], [role=\"switch\"], button'); if (sw) { sw.click(); 'clicked switch'; } else { parent.click(); 'clicked parent'; } } else { 'not found'; }",
+          'new Promise((resolve, reject) => { const started = Date.now(); let clicked = false; const look = () => { ' +
+          "const el = Array.from(document.querySelectorAll('*')).find(e => e.textContent.trim() === 'Show Test Networks' && e.children.length === 0); " +
+          "const sw = el && el.parentElement.querySelector('[class*=\"switch\"], [class*=\"toggle\"], [role=\"switch\"], button'); " +
+          "const on = sw && (sw.getAttribute('aria-checked') === 'true' || /checked/.test(String(sw.className))); " +
+          "if (on) return resolve(clicked ? 'turned on' : 'already on: left as it is'); " +
+          "if (sw && !clicked) { sw.click(); clicked = true; } " +
+          "if (Date.now() - started > 10000) return reject(new Error(!el ? 'Show Test Networks not found' : !sw ? 'The Show Test Networks switch was not found' : 'The Show Test Networks switch did not turn on')); " +
+          'setTimeout(look, 200); }; look(); })',
       },
-      description: 'Toggle "Show Test Networks" switch on',
+      description: 'Turn the "Show Test Networks" switch on, unless it already is (a click would turn it off), and check it is on',
     },
   ],
   tags: ['network', 'settings', 'testnet', 'nile', 'shasta'],
