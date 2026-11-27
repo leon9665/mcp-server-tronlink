@@ -175,6 +175,8 @@ export function extendTransactionExpiration(
     }
     pos = end;
   }
+  // (bytes without one: left as they are — the node takes no transaction without an
+  // expiration, and one created for co-signers is held to it by assertRawTransfer)
   if (!replaced) return tx;
 
   const newRaw = Uint8Array.from(out);
@@ -197,6 +199,71 @@ export function assertTransactionId(tx: Record<string, unknown>): void {
   }
   if (bytesToHex(sha256(hexToBytes(rawHex))) !== txID.toLowerCase()) {
     throw new Error('The node returned a transaction whose txID does not match its raw data; nothing was signed.');
+  }
+}
+
+/** The fields of a protobuf message, in order: a varint's value, or a length-delimited field's bytes. */
+function readFields(bytes: Uint8Array): Array<{ field: number; value: bigint | Uint8Array }> {
+  const fields: Array<{ field: number; value: bigint | Uint8Array }> = [];
+  let pos = 0;
+  while (pos < bytes.length) {
+    const [tag, afterTag] = readVarint(bytes, pos);
+    const wireType = Number(tag & 7n);
+    if (wireType === 0) {
+      const [value, end] = readVarint(bytes, afterTag);
+      fields.push({ field: Number(tag >> 3n), value });
+      pos = end;
+    } else if (wireType === 2) {
+      const [length, afterLength] = readVarint(bytes, afterTag);
+      const end = afterLength + Number(length);
+      if (end > bytes.length) throw new Error('Malformed transaction: truncated field');
+      fields.push({ field: Number(tag >> 3n), value: bytes.slice(afterLength, end) });
+      pos = end;
+    } else {
+      throw new Error(`Malformed transaction: unsupported wire type ${wireType}`);
+    }
+  }
+  return fields;
+}
+
+/**
+ * Make sure the raw bytes of a transaction — what its txID is the hash of,
+ * and so what is signed — are one TRX transfer, the one asked for. A
+ * transaction handed to co-signers is not put to this wallet first, which
+ * would hold its bytes to what it shows: this does, by reading them
+ * (Transaction.raw: expiration = 8, data = 10, contract = 11; Contract: type = 1, parameter = 2 — its
+ * value = 2 —, Permission_id = 5; TransferContract: owner = 1, to = 2,
+ * amount = 3). Each must be there once; a field left out is at its default.
+ */
+export function assertRawTransfer(rawHex: string, asked: { owner: string; to: string; amount: number; permissionId: number; expiration: number }): void {
+  const one = (fields: ReturnType<typeof readFields>, field: number) => {
+    const found = fields.filter((f) => f.field === field);
+    if (found.length > 1) throw new Error(`field ${field} is there ${found.length} times`);
+    return found[0]?.value;
+  };
+  const bytesOf = (value: bigint | Uint8Array | undefined) => (value instanceof Uint8Array ? value : new Uint8Array());
+  const numberOf = (value: bigint | Uint8Array | undefined) => (typeof value === 'bigint' ? value : 0n);
+  let differ: string[];
+  try {
+    const raw = readFields(hexToBytes(rawHex));
+    const contract = readFields(bytesOf(one(raw, 11)));
+    const parameter = readFields(bytesOf(one(contract, 2)));
+    const transfer = readFields(bytesOf(one(parameter, 2)));
+    differ = [
+      numberOf(one(raw, RAW_EXPIRATION_FIELD)) !== BigInt(asked.expiration) && 'expiration',
+      bytesOf(one(raw, 10)).length > 0 && 'data (a memo)',
+      new TextDecoder().decode(bytesOf(one(parameter, 1))) !== 'type.googleapis.com/protocol.TransferContract' && 'its type',
+      numberOf(one(contract, 1)) !== 1n && 'its kind',
+      bytesToHex(bytesOf(one(transfer, 1))) !== addressToHex(asked.owner) && 'owner_address',
+      bytesToHex(bytesOf(one(transfer, 2))) !== addressToHex(asked.to) && 'to_address',
+      numberOf(one(transfer, 3)) !== BigInt(asked.amount) && 'amount',
+      numberOf(one(contract, 5)) !== BigInt(asked.permissionId) && 'Permission_id',
+    ].filter((name): name is string => typeof name === 'string');
+  } catch (error) {
+    differ = [error instanceof Error ? error.message : String(error)];
+  }
+  if (differ.length > 0) {
+    throw new Error(`The raw transaction the node returned — what would be signed — is not the transfer it shows (${differ.join(', ')})`);
   }
 }
 

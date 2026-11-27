@@ -187,3 +187,36 @@ test('an address that is no TRON address is refused before the service is asked'
   await assert.rejects(cap.queryAuth('bad'), /Invalid address: "bad"/);
   await assert.rejects(cap.queryTransactionList({ address: 'bad', start: 0, limit: 10, state: 255 }), /Invalid address/);
 });
+
+test('a transaction is kept for signing no longer than it can be broadcast, and not at all once it has expired', async () => {
+  const bodies = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => { bodies.push(JSON.parse(body)); res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ code: 0, message: 'ok' })); });
+  }).listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  try {
+    const cap = capability(`http://127.0.0.1:${server.address().port}`);
+    const inAnHour = Date.now() + 3600_000;
+    const tx = (expiration) => ({ raw_data: { expiration } });
+    await cap.submitTransaction({ address: B, transaction: tx(inAnHour) });
+    assert.equal(bodies.at(-1).expire_time, inAnHour); // not 24 hours, for a transaction that lasts one
+    await cap.submitTransaction({ address: B, transaction: tx(inAnHour), expire_time: inAnHour + 86_400_000 });
+    assert.equal(bodies.at(-1).expire_time, inAnHour);
+    await cap.submitTransaction({ address: B, transaction: tx(inAnHour), expire_time: inAnHour - 60_000 });
+    assert.equal(bodies.at(-1).expire_time, inAnHour - 60_000);
+    const sent = bodies.length;
+    // a time asked for that has passed (or is none) would hand the service a transaction it shows to no one
+    for (const passed of [Date.now() - 1000, 0, -1]) {
+      await assert.rejects(cap.submitTransaction({ address: B, transaction: tx(inAnHour), expire_time: passed }), /has passed already.*was not submitted for signing/);
+    }
+    for (const none of [0, -1, 'soon']) {
+      await assert.rejects(cap.submitTransaction({ address: B, transaction: tx(none) }), /The transaction expired at .*it was not submitted for signing/);
+    }
+    await assert.rejects(cap.submitTransaction({ address: B, transaction: tx(Date.now() - 120_000) }), /The transaction expired at .*it was not submitted for signing/);
+    assert.equal(bodies.length, sent);
+  } finally {
+    server.close();
+  }
+});

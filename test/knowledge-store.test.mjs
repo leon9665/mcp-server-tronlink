@@ -4,7 +4,7 @@ import { mkdtemp, readFile, stat, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import { RedactingKnowledgeStore, redactToolInput, withToolInput } from '../dist/knowledge-store.js';
+import { RedactingKnowledgeStore, redactToolInput, withFinalOutcome, withToolInput } from '../dist/knowledge-store.js';
 
 test('typed text, clipboard text and scripts are not recorded', () => {
   assert.deepEqual(redactToolInput({ selector: '#password', text: 'hunter2' }), {
@@ -244,6 +244,49 @@ test('steps recorded at the same moment each keep their own record, and can all 
     const steps = await store.getLastSteps(20, 'session', 'tl-1763012345');
     assert.deepEqual(steps.map((step) => step.target).sort(), [...Array(8)].map((_, i) => `#missing-${i}`).sort());
     assert.equal((await stat(files[0])).mode & 0o777, 0o600);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a call is recorded once, with the answer its caller got — not the one its handler gave first', async () => {
+  const { readdir } = await import('node:fs/promises');
+  const dir = await mkdtemp(join(tmpdir(), 'tl-knowledge-'));
+  try {
+    const store = new RedactingKnowledgeStore(dir);
+    const step = (name, outcome) => ({
+      sessionId: 's1', context: 'prod', tool: { name, input: {} }, timing: { startedAt: '', completedAt: '', durationMs: 0 }, outcome,
+    });
+    const records = async () => Promise.all((await readdir(join(dir, 's1', 'steps'))).sort().map(async (file) => {
+      const { tool, outcome } = JSON.parse(await readFile(join(dir, 's1', 'steps', file), 'utf8'));
+      return [tool.name, outcome.ok, outcome.errorMessage ?? null];
+    }));
+    // core's handler records a success; the server then refuses the read
+    const refused = await withFinalOutcome(store, async () => {
+      await store.recordStep(step('tl_describe_screen', { ok: true, resultSummary: 'the page' }));
+      return { ok: false, error: { code: 'TL_INTERNAL_ERROR', message: 'The page moved on while it was being read' } };
+    }, (final) => (final.ok ? undefined : { ok: false, errorCode: final.error.code, errorMessage: final.error.message }));
+    assert.equal(refused.ok, false);
+    assert.deepEqual(await records(), [['tl_describe_screen', false, 'The page moved on while it was being read']]);
+    // the handler's record, then the server's own of another answer: one record, the last
+    await withFinalOutcome(store, async () => {
+      await store.recordStep(step('tl_navigate', { ok: true }));
+      await store.recordStep(step('tl_navigate', { ok: false, errorMessage: 'TronLink went on to "#/guide"' }));
+      return { ok: false, error: { message: 'TronLink went on to "#/guide"' } };
+    }, () => undefined);
+    // an answer left as recorded
+    await withFinalOutcome(store, async () => { await store.recordStep(step('tl_get_state', { ok: true })); return { ok: true }; }, () => undefined);
+    // a batch's steps are recorded as each ends, not at the batch's end
+    await withFinalOutcome(store, async () => {
+      await withFinalOutcome(store, async () => { await store.recordStep(step('tl_click', { ok: true })); return { ok: true }; }, () => undefined);
+      assert.equal((await records()).at(-1)[0], 'tl_click');
+      return { ok: true };
+    }, () => undefined);
+    // a call that throws still leaves its record
+    await assert.rejects(withFinalOutcome(store, async () => { await store.recordStep(step('tl_evaluate', { ok: true })); throw new Error('boom'); }, () => undefined), /boom/);
+    assert.deepEqual((await records()).map(([name, ok]) => [name, ok]), [
+      ['tl_describe_screen', false], ['tl_navigate', false], ['tl_get_state', true], ['tl_click', true], ['tl_evaluate', true],
+    ]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -274,6 +274,71 @@ test('a wallet that has not been created yet is not reported as unlocked', async
   assert.equal(state.isUnlocked, false);
 });
 
+test('a contact, a recipient or an amount being sent is not reported as the account\'s address or balance', async () => {
+  const { TronLinkStateSnapshotCapability } = await import('../dist/capabilities/state-snapshot.js');
+  const read = (route, dom = WALLET_LOOKING) => new TronLinkStateSnapshotCapability().getState(statePage(`${WALLET}${route}`, dom));
+  // the address book shows contacts; the confirm page of a transfer, its recipient and "2 TRX"
+  for (const route of ['#/address_book/list', '#/transfer/step3', '#/transfer/step1', '#/settings']) {
+    const state = await read(route);
+    assert.equal(state.accountAddress, undefined, route);
+    assert.equal(state.balanceTrx, undefined, route);
+    assert.equal(state.isUnlocked, true, route);
+  }
+  // a screen that asks for the password of a wallet that is unlocked (to change it) is no login screen
+  assert.equal((await read('#/settings/change_password', { ...WALLET_LOOKING, hasPasswordInput: true })).isUnlocked, true);
+  const asksPassword = statePage(`${WALLET}#/authentication`, WALLET_LOOKING);
+  asksPassword.locator = () => ({ first: () => ({ isVisible: async () => true }) });
+  assert.equal((await new TronLinkStateSnapshotCapability().getState(asksPassword)).currentScreen, 'unknown'); // not "login"
+  // TronLink's other pages (the Ledger import, open before any wallet exists) tell nothing of the wallet
+  const ledger = await new TronLinkStateSnapshotCapability().getState(statePage(`chrome-extension://${EXTENSION_ID}/ledger_import/ledger_import.html#/import`, WALLET_LOOKING));
+  assert.equal(ledger.isUnlocked, false);
+  // the wallet's page in the background, at an address without a screen, showing its login: not unlocked
+  const login = statePage(WALLET, WALLET_LOOKING);
+  login.locator = () => ({ first: () => ({ isVisible: async () => true }) });
+  assert.equal((await new TronLinkStateSnapshotCapability().getState(statePage('https://app.example/', WALLET_LOOKING, [login]))).isUnlocked, false);
+  // on the home screen they are the account's
+  const home = await read('#/home');
+  assert.equal(home.accountAddress, WALLET_LOOKING.address);
+  assert.equal(home.balanceTrx, '999');
+});
+
+test('a screen open to a browser without a wallet does not tell that the wallet is unlocked', async () => {
+  const { TronLinkStateSnapshotCapability } = await import('../dist/capabilities/state-snapshot.js');
+  const fresh = { isLoaded: true, hasPasswordInput: false, address: '', balance: '', network: '' };
+  for (const route of ['#/import_watch_address', '#/import_wallet', '#/create_wallet', '#/import_path', '#/ledger_address', '#/login', '#/guide', '#/import_wallet/step2']) {
+    const state = await new TronLinkStateSnapshotCapability().getState(statePage(`${WALLET}${route}`, fresh));
+    assert.equal(state.isUnlocked, false, route);
+  }
+});
+
+test('a cleanup asked for while the session is starting stops the start: the browser does not come up afterwards', async () => {
+  const manager = sessionManager();
+  let opened;
+  let closed = 0;
+  // the start, as it is when the browser has opened: a context and a page are set
+  manager.launchOnce = () => new Promise((resolve) => {
+    opened = () => {
+      manager.context = { close: async () => { closed++; } };
+      manager.activePage = livePage(`${WALLET}#/home`);
+      resolve({ sessionId: 's' });
+    };
+  });
+  const starting = manager.launch({});
+  const cleaning = manager.cleanup();
+  let cleaned = false;
+  cleaning.then(() => { cleaned = true; });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(cleaned, false, 'not told as cleaned while the browser may still open');
+  opened();
+  await assert.rejects(starting, /stopped \(tl_cleanup\) while it was starting: the browser was closed/);
+  assert.equal(await cleaning, true);
+  assert.equal(closed >= 1, true);
+  assert.equal(manager.hasActiveSession(), false);
+  // and a new session can be started
+  manager.launchOnce = async () => ({ sessionId: 't' });
+  assert.deepEqual(await manager.launch({}), { sessionId: 't' });
+});
+
 // ── Active page ─────────────────────────────────────────
 
 const livePage = (url, closed = false) => ({ url: () => url, isClosed: () => closed, bringToFront: async () => {}, goto: async () => {} });
@@ -417,6 +482,14 @@ test('screenshots are written readable by this user only', async () => {
     assert.equal(fs.statSync(shot.path).mode & 0o777, 0o600);
     assert.equal(fs.statSync(path.dirname(shot.path)).mode & 0o777, 0o700);
     assert.equal(fs.readFileSync(shot.path, 'utf8'), 'png');
+    // a whole page is as tall as the picture, not as the window
+    const png = Buffer.alloc(24);
+    png.writeUInt32BE(0x49484452, 12);
+    png.writeUInt32BE(1280, 16);
+    png.writeUInt32BE(2436, 20);
+    page.screenshot = async () => png;
+    const whole = await manager.screenshot({ fullPage: true });
+    assert.deepEqual([whole.width, whole.height], [1280, 2436]);
   } finally {
     process.chdir(previous);
     fs.rmSync(dir, { recursive: true, force: true });

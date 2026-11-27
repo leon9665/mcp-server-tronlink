@@ -51,7 +51,7 @@ const recordRecipient = {
   input: {
     script:
       'delete window.__tlmcpTransfer; ' +
-      `const field = document.querySelector('${RECIPIENT_FIELD}'); const to = (field?.__tlmcpTyped || '').trim(); if (field) delete field.__tlmcpTyped; ` +
+      `const fields = Array.from(document.querySelectorAll('${RECIPIENT_FIELD}')); const to = (fields.find(f => f.__tlmcpTyped)?.__tlmcpTyped || '').trim(); fields.forEach(f => delete f.__tlmcpTyped); ` +
       "if (!to) { throw new Error('No recipient was typed into the form (or the page drew the field anew since): nothing was sent'); } " +
       "window.__tlmcpTransfer = { to }; 'recipient ' + to",
   },
@@ -62,7 +62,7 @@ const recordAmount = {
   tool: 'evaluate',
   input: {
     script:
-      `const field = document.querySelector('${AMOUNT_FIELD}'); const amount = (field?.__tlmcpTyped || '').trim(); if (field) delete field.__tlmcpTyped; ` +
+      `const fields = Array.from(document.querySelectorAll('${AMOUNT_FIELD}')); const amount = (fields.find(f => f.__tlmcpTyped)?.__tlmcpTyped || '').trim(); fields.forEach(f => delete f.__tlmcpTyped); ` +
       'const transfer = window.__tlmcpTransfer; ' +
       "if (!transfer || !amount) { delete window.__tlmcpTransfer; throw new Error('No amount was typed into the form (or the page drew the field anew since), or the recipient was not noted: nothing was sent'); } " +
       "transfer.amount = amount; 'amount ' + amount",

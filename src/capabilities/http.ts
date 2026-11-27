@@ -21,6 +21,12 @@ export async function fetchWithTimeout(
     if (err instanceof Error && err.name === 'TimeoutError') {
       throw new Error(`${label} did not answer within ${timeoutMs / 1000} seconds`);
     }
+    // An error of fetch itself may quote what it was given: the URL (which may
+    // carry a key in its path) or a header's value (the API key)
+    const secrets = [url, ...Object.values((init.headers ?? {}) as Record<string, string>)].filter((value) => typeof value === 'string' && value.length > 0);
+    if (err instanceof Error && secrets.some((secret) => err.message.includes(secret))) {
+      throw new Error(`${label} could not be sent: ${secrets.reduce((message, secret) => message.split(secret).join('[not shown]'), err.message)}`);
+    }
     throw err;
   }
 }

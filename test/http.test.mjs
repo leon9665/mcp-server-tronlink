@@ -53,3 +53,16 @@ test('a normal answer comes through unchanged', async () => {
     server.close();
   }
 });
+
+test('an error of fetch itself does not quote the URL or a header it was given', async () => {
+  // fetch refuses a URL with credentials, and a header value with a line break — quoting each in its error
+  await assert.rejects(fetchWithTimeout('TronGrid POST /wallet/getaccount', 'https://user:SECRET-PASSWORD@nile.example.com/wallet/getaccount'), (error) => {
+    assert.match(error.message, /^TronGrid POST \/wallet\/getaccount could not be sent: /);
+    assert.doesNotMatch(error.message, /SECRET-PASSWORD/);
+    return true;
+  });
+  await assert.rejects(fetchWithTimeout('TronGrid GET /x', 'https://nile.example.com/x', { headers: { 'TRON-PRO-API-KEY': 'SECRET-KEY\nSECOND-LINE' } }), (error) => {
+    assert.doesNotMatch(error.message, /SECRET-KEY|SECOND-LINE/);
+    return true;
+  });
+});

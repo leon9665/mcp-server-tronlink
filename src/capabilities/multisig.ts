@@ -122,10 +122,29 @@ export class TronLinkMultiSigCapability implements MultiSigCapability {
       .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
       .join('&');
 
-    // Default expire_time to 24 hours from now if not specified
+    // The service keeps the transaction for signing until expire_time: no
+    // longer than the transaction itself can be broadcast (its own
+    // expiration) — its signers would be collecting signatures for nothing.
+    // Without one of its own, 24 hours
+    const given = (params.transaction as { raw_data?: { expiration?: unknown } } | undefined)?.raw_data?.expiration;
+    const ownExpiration = Number(given);
+    // (0, a negative time or anything else that is no time ahead: expired too)
+    if (given !== undefined && !(ownExpiration > Date.now())) {
+      throw new Error(
+        `The transaction expired at ${Number.isFinite(ownExpiration) && Math.abs(ownExpiration) < 8.64e15 ? new Date(ownExpiration).toISOString() : JSON.stringify(given)}: it can no longer be broadcast, so it was not submitted for signing. Create it anew.`,
+      );
+    }
+    // (a time that has passed would hand the service a transaction it no longer shows to its signers)
+    if (params.expire_time !== undefined && !(Number(params.expire_time) > Date.now())) {
+      throw new Error(
+        `expire_time ${JSON.stringify(params.expire_time)} has passed already (it is a time in milliseconds): the transaction was not submitted for signing. ` +
+        'Leave it out to keep the transaction for as long as it can be broadcast.',
+      );
+    }
+    const asked = params.expire_time ?? (ownExpiration > 0 ? ownExpiration : Date.now() + 24 * 60 * 60 * 1000);
     const body = {
       ...params,
-      expire_time: params.expire_time ?? (Date.now() + 24 * 60 * 60 * 1000),
+      expire_time: ownExpiration > 0 ? Math.min(asked, ownExpiration) : asked,
     };
 
     const resp = await fetchWithTimeout(`Multisig service POST ${path}`, `${this.config.baseURL}${path}?${qs}`, {

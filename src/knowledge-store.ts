@@ -116,6 +116,40 @@ export function withToolInput<T>(input: Record<string, unknown>, fn: () => Promi
   return callInput.run(input, fn);
 }
 
+/**
+ * Set while the record of a call is held back. Core records a call as its
+ * own handler answered it; the server may still answer it otherwise (a read
+ * of a page that closed meanwhile, a screen TronLink left at once), and
+ * records its own answer then: two records, the first of them wrong. The one
+ * record of the call is written once its answer is final (see withFinalOutcome).
+ */
+const heldSteps = new AsyncLocalStorage<RecordStepParams[] | undefined>();
+
+/**
+ * Run a tool call, and write its record when it has ended: one record (the
+ * last made for it), with the outcome `final` gives (undefined: as
+ * recorded). The history then tells what the caller was told.
+ */
+export async function withFinalOutcome<T>(
+  store: KnowledgeStore, run: () => Promise<T>, final: (value: T) => RecordStepParams['outcome'] | undefined,
+): Promise<T> {
+  const held: RecordStepParams[] = [];
+  let step: RecordStepParams | undefined;
+  let outcome: RecordStepParams['outcome'] | undefined;
+  try {
+    const value = await heldSteps.run(held, run);
+    outcome = final(value);
+    return value;
+  } finally {
+    step = held.at(-1);
+    // Written outside the hold: a call run within another's (a batch's steps) writes its own record at its own end
+    if (step) await heldSteps.run(undefined, () => store.recordStep(outcome ? { ...step!, outcome } : step!).then(() => {}, () => {}));
+  }
+}
+
+/** Write a record now, as one of its own: not held as the record of the call it is made within (a batch's step that was not run). */
+export const recordedApart = <T>(run: () => Promise<T>): Promise<T> => heldSteps.run(undefined, run);
+
 export class RedactingKnowledgeStore extends KnowledgeStore {
   private readonly dir: string;
   /** Steps written so far: part of each file name, which keeps them apart. */
@@ -137,6 +171,11 @@ export class RedactingKnowledgeStore extends KnowledgeStore {
   }
 
   override async recordStep(params: RecordStepParams): Promise<string> {
+    const held = heldSteps.getStore();
+    if (held) {
+      held.push(params);
+      return '';
+    }
     // Create the directories private first, so the step file is never
     // reachable by other users — not even before its own mode is tightened
     const sessionDir = path.join(this.dir, params.sessionId);

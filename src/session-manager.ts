@@ -48,6 +48,9 @@ interface AccessibilityNode {
 interface SnapshotElement { role: string; selector?: string; mark?: string }
 /** The elements of a page's last accessibility snapshot, in tree order, each with a selector for exactly that element. */
 const snapshotElements = new WeakMap<Page, SnapshotElement[]>();
+/** The roles core gives a reference to (its INCLUDED_ROLES): only their elements are marked. */
+const REFERENCED_ROLES = new Set(['button', 'checkbox', 'combobox', 'dialog', 'heading', 'img', 'link', 'list', 'listbox', 'listitem', 'menuitem',
+  'navigation', 'option', 'radio', 'tab', 'tabpanel', 'textbox']);
 /** What an accessibility reference stands for: an element (its selector, and its mark) of one page. */
 interface RefTarget { selector: string; page?: Page; mark?: string }
 let snapshotCount = 0;
@@ -141,9 +144,10 @@ async function accessibilitySnapshot(page: Page): Promise<AccessibilityNode | nu
       if (role === 'InlineTextBox') return [];
       const says = !(node.ignored || !role || role === 'none' || role === 'generic');
       const named = ({ StaticText: 'text', image: 'img', RootWebArea: 'WebArea' } as Record<string, string>)[role] ?? role;
-      if (says && named !== 'text' && depth <= MAX_REFERENCED_DEPTH && node.backendDOMNodeId === undefined) {
+      const referenced = says && REFERENCED_ROLES.has(named.toLowerCase()) && depth <= MAX_REFERENCED_DEPTH;
+      if (referenced && node.backendDOMNodeId === undefined) {
         elements.push({ role: named.toLowerCase() }); // keeps the order; core's own selector is used for it
-      } else if (says && named !== 'text' && depth <= MAX_REFERENCED_DEPTH) {
+      } else if (referenced) {
         const mark = `${generation}-${elements.length}`;
         // Added to the marks of earlier snapshots, which their references still use
         elements.push({ role: named.toLowerCase(), selector: refSelector(mark), mark });
@@ -222,6 +226,12 @@ export class TronLinkSessionManager implements ISessionManager {
   private config: TronLinkSessionManagerConfig;
   private browser: Browser | undefined;
   private context: BrowserContext | undefined;
+  /** The pages the clipboard is being read through (see readClipboard). */
+  private clipboardReaders = new Set<Page>();
+  private openPagesOrClosed(): Page[] {
+    return (this.context?.pages() ?? []).filter((page) => !this.clipboardReaders.has(page));
+  }
+
   /** The active page, as other calls see it once this one has ended. */
   private currentPage: Page | undefined;
 
@@ -252,6 +262,9 @@ export class TronLinkSessionManager implements ISessionManager {
   private mode: EnvironmentMode;
   private userDataDir: string | undefined;
   private launching = false;
+  /** The start under way, if any, and whether a cleanup has asked for it to stop. */
+  private launchRun: Promise<SessionLaunchResult> | undefined;
+  private stopRequested = false;
   /** Recent browser dialogs that were auto-handled (kept last 20). */
   private dialogHistory: DialogRecord[] = [];
 
@@ -287,16 +300,28 @@ export class TronLinkSessionManager implements ISessionManager {
     }
 
     this.launching = true;
-    try {
-      return await this.launchOnce(input);
-    } catch (error) {
-      // A half-started session would leave the browser and its profile
-      // directory behind, out of reach of tl_cleanup — tear it down now.
-      await this.cleanup();
-      throw error;
-    } finally {
-      this.launching = false;
-    }
+    this.stopRequested = false;
+    this.launchRun = (async () => {
+      try {
+        const result = await this.launchOnce(input);
+        this.assertNotStopped();
+        return result;
+      } catch (error) {
+        // A half-started session would leave the browser and its profile
+        // directory behind, out of reach of tl_cleanup — tear it down now.
+        await this.teardown();
+        throw error;
+      } finally {
+        this.launching = false;
+        this.launchRun = undefined;
+      }
+    })();
+    return this.launchRun;
+  }
+
+  /** A cleanup asked for while the session starts stops the start: the browser it opened is closed, not left running. */
+  private assertNotStopped(): void {
+    if (this.stopRequested) throw new Error('The session was stopped (tl_cleanup) while it was starting: the browser was closed.');
   }
 
   private async launchOnce(input: SessionLaunchInput): Promise<SessionLaunchResult> {
@@ -363,6 +388,7 @@ export class TronLinkSessionManager implements ISessionManager {
       slowMo: this.config.slowMo,
     });
 
+    this.assertNotStopped();
     // Auto-handle browser dialogs (alert/confirm/prompt/beforeunload)
     // to prevent them from blocking Playwright operations.
     this.installContextDialogHandler(this.context);
@@ -415,7 +441,22 @@ export class TronLinkSessionManager implements ISessionManager {
     };
   }
 
+  /**
+   * Stop the session. One that is still starting is stopped as it starts:
+   * the start is told, waited for (the browser may be opening this moment),
+   * and what it opened is closed — "cleaned" is not told of a browser that
+   * then comes up all the same.
+   */
   async cleanup(): Promise<boolean> {
+    if (this.launchRun) {
+      this.stopRequested = true;
+      await this.launchRun.catch(() => {});
+    }
+    return this.teardown();
+  }
+
+  private async teardown(): Promise<boolean> {
+    this.clipboardReaders.clear();
     try {
       // Stop capabilities
       if (this.config.capabilities?.fixture) {
@@ -480,7 +521,7 @@ export class TronLinkSessionManager implements ISessionManager {
     // TronLink's confirmation popup closes itself once it is answered: carry
     // on in the wallet's page, or in whatever is still open
     if (this.activePage.isClosed()) {
-      const open = (this.context?.pages() ?? []).filter((p) => !p.isClosed());
+      const open = this.openPages();
       const fallback = open.find((p) => this.classifyPageRole(p) === 'extension') ?? open[0];
       if (!fallback) {
         throw new Error('The browser has no open page left. Call tl_cleanup, then tl_launch.');
@@ -492,6 +533,20 @@ export class TronLinkSessionManager implements ISessionManager {
     }
     if (own) own.first ??= this.activePage;
     return withAccessibility(this.activePage);
+  }
+
+  /**
+   * The active page as the calls that follow will find it: what the call
+   * last ended set, not the page a call under way started on (see callPage),
+   * and with no other taken in its place if it has closed (as getPage does).
+   */
+  currentActivePage(): Page | undefined {
+    return this.currentPage;
+  }
+
+  /** Whether `page` is one of the wallet's own (the extension's), not a site's. */
+  isWalletOwnPage(page: Page): boolean {
+    return this.extensionId !== undefined && page.url().startsWith(`chrome-extension://${this.extensionId}/`);
   }
 
   /**
@@ -526,10 +581,27 @@ export class TronLinkSessionManager implements ISessionManager {
     this.activePage = page;
   }
 
+  /** The pages that are open (not the one the clipboard is read through). */
+  openPages(): Page[] {
+    return (this.context?.pages() ?? []).filter((page) => !page.isClosed() && !this.clipboardReaders.has(page));
+  }
+
+  /** The pages a reading tool reads besides the active one: the one a screenshot is asked of, the wallet's for its state. */
+  pagesReadBy(tool: string, target: unknown): Page[] {
+    try {
+      if (tool === 'screenshot' && typeof target === 'string') return [this.getTargetPage(target)];
+      if (tool === 'get_state' || tool === 'describe_screen') return this.openPages().filter((page) => this.classifyPageRole(page) === 'extension');
+    } catch {
+      // no such page: the call says so itself
+    }
+    return [];
+  }
+
   getTrackedPages(): TrackedPage[] {
     if (!this.context) return [];
 
-    return this.context.pages().map((page) => ({
+    // (the page the clipboard is read through, open for a moment, is no tab to switch to or to navigate)
+    return this.openPagesOrClosed().map((page) => ({
       page,
       role: this.classifyPageRole(page),
       url: page.url(),
@@ -767,10 +839,12 @@ export class TronLinkSessionManager implements ISessionManager {
     }
 
     // For external URLs (dApps), check if there's an existing dapp page to reuse
+    // — the active one first: with two web pages open, the one switched to
+    // is the one that goes on, not the first that was opened (and what it held)
+    const active = this.activePage;
     const existingPages = this.getTrackedPages();
-    const dappPage = existingPages.find(
-      (p) => p.role === 'dapp' && !p.url.startsWith('chrome-extension://'),
-    );
+    const isWebPage = (p: TrackedPage) => p.role === 'dapp' && !p.url.startsWith('chrome-extension://') && !p.page.isClosed();
+    const dappPage = existingPages.find((p) => p.page === active && isWebPage(p)) ?? existingPages.find(isWebPage);
     if (dappPage) {
       await dappPage.page.goto(url);
       this.activePage = dappPage.page;
@@ -851,12 +925,14 @@ export class TronLinkSessionManager implements ISessionManager {
 
     // Get viewport dimensions
     const viewport = page.viewportSize() || { width: 0, height: 0 };
+    // The picture's own size (a PNG's header holds it): a whole page is taller than the window
+    const isPng = buffer.length >= 24 && buffer.readUInt32BE(12) === 0x49484452;
 
     return {
       path: filePath,
       base64,
-      width: viewport.width,
-      height: viewport.height,
+      width: isPng ? buffer.readUInt32BE(16) : viewport.width,
+      height: isPng ? buffer.readUInt32BE(20) : viewport.height,
     };
   }
 
@@ -1007,12 +1083,6 @@ export class TronLinkSessionManager implements ISessionManager {
   }
 
   /**
-   * Run `use` with the active page allowed to use the clipboard, which the
-   * browser otherwise refuses to read from. Only for the call, and for a web
-   * page only for its own site: the clipboard is the user's own, and a web
-   * page left with the permission could read it at any time.
-   */
-  /**
    * Let the active page write to the clipboard while `use` runs. TronLink's
    * pages need nothing (its manifest allows it); a web page is allowed only
    * for its own site, only for writing.
@@ -1038,6 +1108,7 @@ export class TronLinkSessionManager implements ISessionManager {
     const context = this.getContext();
     const active = this.getPage();
     const reader = await context.newPage();
+    this.clipboardReaders.add(reader);
     try {
       await reader.route(`${CLIPBOARD_READER_ORIGIN}/**`, (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>clipboard</title>' }));
       await reader.goto(`${CLIPBOARD_READER_ORIGIN}/`);
@@ -1047,6 +1118,7 @@ export class TronLinkSessionManager implements ISessionManager {
     } finally {
       await context.clearPermissions().catch(() => {});
       await reader.close().catch(() => {});
+      this.clipboardReaders.delete(reader);
       if (!active.isClosed()) await active.bringToFront().catch(() => {});
     }
   }

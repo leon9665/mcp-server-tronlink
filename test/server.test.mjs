@@ -69,10 +69,27 @@ test('a service URL that is no https URL (or http to this machine or a private n
   assert.match(startupLog({ TL_MULTISIG_BASE_URL: 'http://8.8.8.8' }), /Fatal error: Invalid TL_MULTISIG_BASE_URL/);
   // the error does not repeat the value: a URL may carry an API key
   assert.doesNotMatch(startupLog({ TL_TRONGRID_URL: 'http://example.com/SECRETKEY123' }), /SECRETKEY123/);
-  // a key in a valid URL's path or query is not logged either (an MCP client keeps the log)
-  const log = startupLog({ TL_TRONGRID_URL: 'https://nile.example.com/APIKEY987/?token=QUERYKEY654' });
+  // a key in a valid URL's path is not logged either (an MCP client keeps the log)
+  const log = startupLog({ TL_TRONGRID_URL: 'https://nile.example.com/APIKEY987/' });
   assert.match(log, /On-chain mode enabled: https:\/\/nile\.example\.com\n/);
-  assert.doesNotMatch(log, /APIKEY987|QUERYKEY654/);
+  assert.doesNotMatch(log, /APIKEY987/);
+  // A user name or password in it would be quoted by fetch in every error; a query or fragment would
+  // swallow the paths added to it (each request going to the wrong address). Refused, without repeating them
+  for (const [url, secret] of [['https://user:PASSWORD321@nile.example.com', 'PASSWORD321'], ['https://USERNAME321@nile.example.com', 'USERNAME321'],
+    ['https://nile.example.com/?token=QUERYKEY654', 'QUERYKEY654'], ['https://nile.example.com/#FRAGMENT654', 'FRAGMENT654'],
+    // (an empty query or fragment too: "/rpc?" + "/wallet/…" is a request to "/rpc")
+    ['https://nile.example.com/rpc?', 'NOTHING-TO-HIDE'], ['https://nile.example.com/rpc#', 'NOTHING-TO-HIDE'], ['http://127.0.0.1:8090/rpc?', 'NOTHING-TO-HIDE']]) {
+    const refused = startupLog({ TL_TRONGRID_URL: url });
+    assert.match(refused, /Fatal error: Invalid TL_TRONGRID_URL: must be a base URL without user name, password, query \(\?…\) or fragment/, url);
+    assert.doesNotMatch(refused, new RegExp(secret), url);
+  }
+  // the API key is sent as a header: one that could not be is refused at startup, not quoted by a failed request later
+  for (const key of ['KEY-ONE\nKEY-TWO', 'KEY WITH SPACES', 'k\u00e9y']) {
+    const refused = startupLog({ TL_TRONGRID_URL: 'https://nile.trongrid.io', TL_TRONGRID_API_KEY: key });
+    assert.match(refused, /Fatal error: Invalid TL_TRONGRID_API_KEY: must be one line/, JSON.stringify(key));
+    assert.doesNotMatch(refused, /KEY-ONE|KEY-TWO|WITH SPACES|k\u00e9y/);
+  }
+  assert.doesNotMatch(startupLog({ TL_TRONGRID_URL: 'https://nile.trongrid.io', TL_TRONGRID_API_KEY: ' 6f1d2c3b-aaaa-bbbb-cccc-0123456789ab ' }), /Fatal error/);
   for (const own of ['http://127.0.0.1:8090', 'http://localhost:8090', 'http://192.168.1.20:8090', 'http://172.20.0.3:8090']) {
     assert.doesNotMatch(startupLog({ TL_TRONGRID_URL: own }), /Fatal error/, own);
   }
@@ -388,7 +405,7 @@ test('a multisig transaction is submitted as it was given, memo and all', async 
     raw_data: {
       ref_block_bytes: '0001',
       ref_block_hash: '0102030405060708',
-      expiration: 1,
+      expiration: Date.now() + 3_600_000, // (one that has expired is not submitted)
       timestamp: 0,
       data: '6d656d6f', // a memo: part of what the co-signers signed
       contract: [{ type: 'TransferContract', parameter: { value: {}, type_url: 'type.googleapis.com/protocol.TransferContract' } }],

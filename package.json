@@ -19,6 +19,7 @@
     "start:e2e": "TL_MODE=e2e node dist/index.js",
     "start:prod": "TL_MODE=prod node dist/index.js",
     "clean": "rm -rf dist",
+    "prepack": "npm run build",
     "test": "npm run build && node --test --test-timeout=60000 test/*.test.mjs"
   },
   "dependencies": {

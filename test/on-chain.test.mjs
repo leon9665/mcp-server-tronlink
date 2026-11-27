@@ -10,6 +10,7 @@ const B = 'TEHcUS1jdmA9yCtfh1bdrPgSk5ukRddbPr';
 const TOKEN = 'TF17BgPaZYbz8oxbjhriubPDsA7ArKoLX3';
 const TRX_PLACEHOLDER = 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb';
 import { createHash } from 'node:crypto';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 
 /** Raw transactions by txID: a txID is the hash of the raw transaction, and that is checked before signing. */
 const RAW_BY_TX_ID = new Map();
@@ -17,6 +18,54 @@ function txIdOf(rawHex) {
   const txId = createHash('sha256').update(Buffer.from(rawHex, 'hex')).digest('hex');
   RAW_BY_TX_ID.set(txId, rawHex);
   return txId;
+}
+/**
+ * The contract a node builds for a request, as java-tron writes it: the
+ * fields as they were sent (addresses in base58), those at their default
+ * (0, false, BANDWIDTH) left out; a contract call's data is the function's
+ * selector and its parameters.
+ */
+function builtContract(target, body) {
+  const kinds = {
+    '/wallet/createtransaction': ['TransferContract', ['owner_address', 'to_address', 'amount']],
+    '/wallet/transferasset': ['TransferAssetContract', ['owner_address', 'to_address', 'asset_name', 'amount']],
+    '/wallet/freezebalancev2': ['FreezeBalanceV2Contract', ['owner_address', 'frozen_balance', 'resource']],
+    '/wallet/unfreezebalancev2': ['UnfreezeBalanceV2Contract', ['owner_address', 'unfreeze_balance', 'resource']],
+    '/wallet/delegateresource': ['DelegateResourceContract', ['owner_address', 'receiver_address', 'balance', 'resource', 'lock', 'lock_period']],
+    '/wallet/undelegateresource': ['UnDelegateResourceContract', ['owner_address', 'receiver_address', 'balance', 'resource']],
+    '/wallet/triggersmartcontract': ['TriggerSmartContract', ['owner_address', 'contract_address', 'call_value']],
+    '/wallet/accountpermissionupdate': ['AccountPermissionUpdateContract', ['owner_address', 'owner', 'actives']],
+  };
+  const path = Object.keys(kinds).find((p) => new URL(target).pathname === p);
+  if (!path || !body) return undefined;
+  const [type, fields] = kinds[path];
+  const isDefault = (v) => v === undefined || v === 0 || v === false || v === 'BANDWIDTH';
+  const value = Object.fromEntries(fields.filter((field) => !isDefault(body[field])).map((field) => [field, body[field]]));
+  if (type === 'TriggerSmartContract') value.data = Buffer.from(keccak_256(Buffer.from(body.function_selector))).toString('hex').slice(0, 8) + (body.parameter ?? '');
+  return { parameter: { value, type_url: `type.googleapis.com/protocol.${type}` }, type, ...(body.Permission_id ? { Permission_id: body.Permission_id } : {}) };
+}
+/** A stubbed transaction left without contents gets those of the request, as a node would build it. */
+function withContract(tx, target, body) {
+  if (tx && typeof tx === 'object' && Array.isArray(tx.raw_data?.contract) && tx.raw_data.contract.length === 0) {
+    const contract = builtContract(target, body);
+    if (contract) tx.raw_data.contract = [contract];
+  }
+}
+/** A contract call is built with the fee limit it was asked with, as a node would (unless the stub sets its own). */
+function withFeeLimit(tx, target, body) {
+  if (tx?.raw_data && target.includes('/wallet/triggersmartcontract') && body?.fee_limit !== undefined && !('fee_limit' in tx.raw_data)) {
+    tx.raw_data.fee_limit = body.fee_limit;
+  }
+}
+/** The raw bytes (hex) of a transaction that is one TRX transfer, as a node encodes it. */
+function rawTransfer(owner, to, amount, permission, expiration = 1000) {
+  const varint = (n) => { const out = []; for (n = BigInt(n); n > 0x7fn; n >>= 7n) out.push(Number(n & 0x7fn) | 0x80); return [...out, Number(n)]; };
+  const bytes = (field, payload) => [...varint((field << 3) | 2), ...varint(payload.length), ...payload];
+  const number = (field, value) => [...varint(field << 3), ...varint(value)];
+  const transfer = [...bytes(1, Buffer.from(addressToHex(owner), 'hex')), ...bytes(2, Buffer.from(addressToHex(to), 'hex')), ...number(3, amount)];
+  const parameter = [...bytes(1, Buffer.from('type.googleapis.com/protocol.TransferContract')), ...bytes(2, transfer)];
+  const contract = [...number(1, 1), ...bytes(2, parameter), ...(permission ? number(5, permission) : [])];
+  return Buffer.from([...bytes(1, [0xab, 0xab]), ...number(8, expiration), ...bytes(11, contract)]).toString('hex');
 }
 /** Give a stubbed transaction the raw data its txID stands for, as a node would. */
 function withRawData(tx) {
@@ -52,8 +101,13 @@ function stubFetch(routes) {
   if (!Object.keys(routes).some((fragment) => '/wallet/getblock'.includes(fragment))) {
     routes['/wallet/getblock'] = () => ({ block_header: { raw_data: { timestamp: Date.now() } } });
   }
+  // A contract call is waited for until it has run: unless a test says otherwise, it has, at once
+  if (!Object.keys(routes).some((fragment) => '/wallet/gettransactioninfobyid'.includes(fragment))) {
+    routes['/wallet/gettransactioninfobyid'] = (body) => ({ id: body.value, blockNumber: 1, receipt: { result: 'SUCCESS' } });
+  }
   // Swaps check the TRX balance first; unless a test says otherwise, it is ample (listed last, after getaccountresource)
-  if (!('/wallet/getaccount' in routes)) routes['/wallet/getaccount'] = () => ({ balance: 1e15 });
+  // …and the account has the default active permission (2)
+  if (!('/wallet/getaccount' in routes)) routes['/wallet/getaccount'] = () => ({ address: A, balance: 1e15, active_permission: [{ id: 2, operations: '7fff1fc0033ec00f000000000000000000000000000000000000000000000000' }] });
   const requests = [];
   globalThis.fetch = async (url, init) => {
     const target = String(url);
@@ -64,11 +118,27 @@ function stubFetch(routes) {
       const answer = routes.balanceOf ? await routes.balanceOf(body) : { constant_result: ['f'.repeat(32).padStart(64, '0')] };
       return json({ result: { result: true }, ...answer });
     }
+    // A V3 swap is simulated before it is signed, and a pool the quote service does not quote is looked up:
+    // unless a test answers them (`simulated`, `v3Pool`), the swap would deliver plenty, and there is no such pool
+    if (target.includes('triggerconstantcontract') && /^(multicall|exactInputSingle)\(/.test(body?.function_selector ?? '')) {
+      const answer = routes.simulated ? await routes.simulated(body) : { out: 1n << 100n };
+      const word = (n) => BigInt(n).toString(16).padStart(64, '0');
+      const out = answer.out === undefined ? undefined : body.function_selector.startsWith('multicall')
+        ? word(32) + word(2) + word(64) + word(128) + word(32) + word(answer.out) + word(0) : word(answer.out);
+      return json({ result: { result: true }, ...(out === undefined ? {} : { constant_result: [out] }), ...answer.response });
+    }
+    if (target.includes('triggerconstantcontract') && ['factory()', 'getPool(address,address,uint24)'].includes(body?.function_selector)) {
+      const pool = body.function_selector === 'factory()' ? addressToHex(TOKEN) : routes.v3Pool ? await routes.v3Pool(body) : undefined;
+      return json({ result: { result: true }, constant_result: [(pool ? pool.slice(2) : '').padStart(64, '0')] });
+    }
     for (const [fragment, handler] of Object.entries(routes)) {
-      if (!target.includes(fragment)) continue;
+      if (['simulated', 'v3Pool'].includes(fragment) || !target.includes(fragment)) continue;
       const answer = await handler(body, target);
       withRawData(answer);
       withRawData(answer?.transaction);
+      withContract(answer, target, body);
+      withContract(answer?.transaction, target, body);
+      withFeeLimit(answer?.transaction, target, body);
       // The Router API quotes the amount it was asked for, unless a test sets `keepAmountInRaw`
       if (target.includes('routerUniversal') && Array.isArray(answer?.data) && !answer.keepAmountInRaw) {
         const amountIn = new URL(target).searchParams.get('amountIn');
@@ -218,7 +288,7 @@ test('a multi-step swap builds every step for the account it started with', asyn
       return {
         transaction: {
           txID: TX_ID,
-          raw_data: { contract: [{ type: 'TriggerSmartContract', parameter: { value: { owner_address: body.owner_address } } }] },
+          raw_data: { contract: [] },
         },
       };
     },
@@ -289,7 +359,7 @@ async function sendWith({ broadcast, lookup, foundAt = Infinity }) {
   stubFetch({
     '/wallet/createtransaction': () => ({
       txID: TX_ID,
-      raw_data: { expiration: 1900000000000, contract: [{ parameter: { value: { owner_address: A } } }] },
+      raw_data: { expiration: 1900000000000, contract: [] },
     }),
     '/wallet/broadcasttransaction': () => {
       if (broadcast === 'unreachable') throw new Error('fetch failed');
@@ -362,6 +432,31 @@ test('a rejection by the node is reported with its reason and the txID after a s
   assert.equal(lookups, 1);
 });
 
+test('a refusal the node also gives after taking the transaction in is an unknown outcome, not "not broadcast"', async () => {
+  // java-tron answers NOT_ENOUGH_EFFECTIVE_CONNECTION (and OTHER_ERROR) also once the transaction is in its pending pool
+  for (const code of ['NOT_ENOUGH_EFFECTIVE_CONNECTION', 'OTHER_ERROR']) {
+    const refusal = { code, message: Buffer.from('P2P broadcast failed.').toString('hex') };
+    const lost = await sendWith({ broadcast: refusal });
+    assert.match(lost.error, new RegExp(`^The outcome is unknown \\(the node answered ${code} \\(P2P broadcast failed\\.\\), which it also does after taking the transaction in\\): transaction ${TX_ID}`), code);
+    assert.ok(lost.lookups > 1, code);
+    // it landed all the same
+    const landed = await sendWith({ broadcast: refusal, foundAt: 2 });
+    assert.equal(landed.result.success, true, code);
+  }
+  // and the next call is held up until it settles: no second signature meanwhile
+  const wallet = fakeWallet();
+  stubFetch({
+    '/wallet/createtransaction': () => ({ txID: TX_ID, raw_data: { expiration: 1900000000000, contract: [] } }),
+    '/wallet/broadcasttransaction': () => ({ code: 'NOT_ENOUGH_EFFECTIVE_CONNECTION', message: Buffer.from('P2P broadcast failed.').toString('hex') }),
+    '/wallet/gettransactionbyid': () => ({}),
+    '/wallet/gettransactioninfobyid': () => ({}),
+  });
+  const cap = capabilityWith(wallet);
+  await assert.rejects(cap.send({ to: B, amount: '1' }), (error) => error instanceof OutcomeUnknownError);
+  await assert.rejects(cap.send({ to: B, amount: '1' }), new RegExp(`Transaction ${TX_ID}, sent earlier, has no outcome yet`));
+  assert.equal(wallet.signed.length, 1);
+});
+
 // ── Contract execution result ───────────────────────────
 
 /** The Transfer event a token emits when it moves tokens, as gettransactioninfobyid lists it. */
@@ -389,7 +484,7 @@ async function sendTrc20With(info, foundAt = 1, amount = '1') {
       result: { result: true },
       transaction: {
         txID: TX_ID,
-        raw_data: { contract: [{ type: 'TriggerSmartContract', parameter: { value: { owner_address: A } } }] },
+        raw_data: { contract: [] },
       },
     }),
     '/wallet/broadcasttransaction': () => ({ result: true, txid: TX_ID }),
@@ -431,9 +526,12 @@ test('a token transfer whose call succeeded without moving the tokens is not rep
 test('a token that keeps a fee: the result says what the recipient received', async () => {
   const fee = transferLog(TOKEN, A, TOKEN, 5n);
   const { result } = await sendTrc20With({ id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B, 95n), fee] }, 1, '100');
-  assert.equal(result.message, `Sent 100 TRC20(${TOKEN}) to ${B}; the recipient received 95`);
+  assert.equal(result.message, `Sent 100 TRC20(${TOKEN}) to ${B}, from account ${A}; the recipient received 95`);
+  // …also when the fee is taken from the recipient after the whole amount arrived
+  const after = await sendTrc20With({ id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B, 100n), transferLog(TOKEN, B, TOKEN, 5n)] }, 1, '100');
+  assert.equal(after.result.message, `Sent 100 TRC20(${TOKEN}) to ${B}, from account ${A}; the recipient received 95`);
   const whole = await sendTrc20With({ id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B, 100n)] }, 1, '100');
-  assert.equal(whole.result.message, `Sent 100 TRC20(${TOKEN}) to ${B}`);
+  assert.equal(whole.result.message, `Sent 100 TRC20(${TOKEN}) to ${B}, from account ${A}`);
 });
 
 test('a token transfer whose result comes late is judged by its Transfer event too', async () => {
@@ -447,7 +545,7 @@ test('a token transfer whose result comes late is judged by its Transfer event t
     stubFetch({
       '/wallet/triggersmartcontract': () => ({
         result: { result: true },
-        transaction: { txID: TX_ID, raw_data: { contract: [{ type: 'TriggerSmartContract' }], expiration: 1000 } },
+        transaction: { txID: TX_ID, raw_data: { contract: [], expiration: 1000 } },
       }),
       '/wallet/broadcasttransaction': () => { throw new Error('socket hang up'); },
       '/wallet/gettransactionbyid': () => ({}),
@@ -595,7 +693,7 @@ test('a swap that fails after its token approval says the approval is still in e
 
   await assert.rejects(
     capabilityWith(wallet).swap({ action: 'execute', from_token: TOKEN, to_token: 'TRX', amount: '1000000' }),
-    new RegExp(`rejected in TronLink Note: the token approval \\(tx ${APPROVAL_ID}\\) was already broadcast and remains in effect; the swap itself was not executed\\.`),
+    new RegExp(`rejected in TronLink\\. Before that, the token approval for this swap \\(tx ${APPROVAL_ID}\\) was confirmed in TronLink and is on-chain: its fee was paid, and it remains in effect \\(a later swap of that amount needs no new one\\) — the swap itself did not happen\\.`),
   );
   assert.equal(signatures, 2);
 });
@@ -619,7 +717,7 @@ test('a swap is not sent while its token approval is still unconfirmed', async (
     }),
     triggerconstantcontract: () => ({ constant_result: ['0'.repeat(64)] }),
     triggersmartcontract: () => ({
-      transaction: { txID: TX_ID, raw_data: { contract: [{ type: 'TriggerSmartContract' }] } },
+      transaction: { txID: TX_ID, raw_data: { contract: [] } },
     }),
     broadcasttransaction: () => ({ result: true, txid: TX_ID }),
     gettransactioninfobyid: () => ({}), // the approval never shows up
@@ -669,7 +767,7 @@ test('a swap is not sent when its confirmed approval left the allowance as it wa
     triggerconstantcontract: () => ({ constant_result: ['0'.repeat(64)] }), // the token takes the call and changes nothing
     triggersmartcontract: (body) => {
       assert.match(body.function_selector, /^approve/, 'the swap must not be built');
-      return { transaction: { txID: APPROVAL_ID, raw_data: { contract: [{ type: 'TriggerSmartContract' }] } } };
+      return { transaction: { txID: APPROVAL_ID, raw_data: { contract: [] } } };
     },
     broadcasttransaction: () => ({ result: true, txid: APPROVAL_ID }),
     gettransactioninfobyid: () => ({ id: APPROVAL_ID, blockNumber: 7, receipt: { result: 'SUCCESS' } }),
@@ -785,8 +883,8 @@ test('a swap whose broadcast outcome is unknown does not claim it was not execut
 
   const error = await sellToken(capabilityWith()).catch((err) => err);
   assert.match(error.message, /The outcome is unknown/);
-  assert.match(error.message, new RegExp(`the token approval \\(tx ${approvalId}\\) was already broadcast and remains in effect\\.$`));
-  assert.doesNotMatch(error.message, /not executed/);
+  assert.match(error.message, new RegExp(`the token approval for this swap \\(tx ${approvalId}\\) was confirmed in TronLink and is on-chain: its fee was paid, and it remains in effect \\(a later swap of that amount needs no new one\\)\\.$`));
+  assert.doesNotMatch(error.message, /did not happen/);
   // still an unknown outcome, which the server does not report as "Failed to …"
   assert.ok(error instanceof OutcomeUnknownError);
 });
@@ -836,7 +934,8 @@ test('a swap retried after its approval had an unknown outcome waits for the app
       return { result: true, txid: TX_ID };
     },
     gettransactionbyid: () => ({}),
-    gettransactioninfobyid: (body) => (approvalLanded && body.value === APPROVAL_ID ? { id: APPROVAL_ID, blockNumber: 7 } : {}),
+    gettransactioninfobyid: (body) => (body.value === TX_ID ? { id: TX_ID, blockNumber: 8, receipt: { result: 'SUCCESS' } } // the swap itself runs at once
+      : approvalLanded && body.value === APPROVAL_ID ? { id: APPROVAL_ID, blockNumber: 7 } : {}),
     '/wallet/getblock': () => ({ block_header: { raw_data: { timestamp: 500 } } }),
   });
   const cap = capabilityWith(wallet);
@@ -880,7 +979,7 @@ test('a swap retried after its approval landed but failed approves again, then g
     gettransactioninfobyid: (body) => {
       if (body.value === FAILED_APPROVAL) return failedLanded ? { id: FAILED_APPROVAL, blockNumber: 7, receipt: { result: 'OUT_OF_ENERGY' } } : {};
       if (body.value === NEW_APPROVAL) return { id: NEW_APPROVAL, blockNumber: 8, receipt: { result: 'SUCCESS' } };
-      return {};
+      return { id: body.value, blockNumber: 9, receipt: { result: 'SUCCESS' } }; // the swap itself runs at once
     },
     '/wallet/getblock': () => ({ block_header: { raw_data: { timestamp: 500 } } }),
   });
@@ -911,7 +1010,7 @@ test('a swap that cannot be built after its approval says the approval remains i
 
   await assert.rejects(
     sellToken(capabilityWith()),
-    new RegExp(`^Error: swap failed Note: the token approval \\(tx ${approvalId}\\) was already broadcast and remains in effect; the swap itself was not executed\\.$`),
+    new RegExp(`^Error: swap failed\\. Before that, the token approval for this swap \\(tx ${approvalId}\\) was confirmed in TronLink and is on-chain: its fee was paid, and it remains in effect \\(a later swap of that amount needs no new one\\) — the swap itself did not happen\\.$`),
   );
 });
 
@@ -1065,6 +1164,124 @@ test('a reverted allowance() or decimals() is not read as a value', async () => 
   assert.equal(tokens.trc20[0].decimals, null);
 });
 
+test('the least a swap accepts is never below the tolerance asked for: 0.015 % of 1,000,000 leaves 999,850', async () => {
+  const calls = [];
+  const quote = (v3) => ({ code: 0, message: 'ok', data: [{
+    amountOut: '1', amountOutRaw: quoted, tokens: v3 ? [TRX_PLACEHOLDER, NILE_WTRX, TOKEN] : [TRX_PLACEHOLDER, TOKEN], symbols: [],
+    poolVersions: v3 ? ['v2', 'v3'] : ['v2'], poolFees: v3 ? ['0', '3000', '0'] : ['0', '0'],
+  }] });
+  let v3 = false;
+  let quoted = '1000000';
+  stubFetch({
+    routerUniversal: () => quote(v3),
+    triggersmartcontract: (body) => { calls.push(body); return { transaction: { txID: TX_ID, raw_data: { contract: [] } } }; },
+    broadcasttransaction: () => ({ result: true, txid: TX_ID }),
+  });
+  const cap = capabilityWith();
+  await cap.swap({ action: 'execute', from_token: 'TRX', to_token: TOKEN, amount: '5000000', slippage: 0.015 });
+  assert.equal(word(calls[0].parameter, 0), 999_850n); // swapExactETHForTokens(amountOutMin, …)
+  // a finer tolerance is cut down to what can be kept, never rounded up past what was asked
+  quoted = '1000000000000';
+  await cap.swap({ action: 'execute', from_token: 'TRX', to_token: TOKEN, amount: '5000000', slippage: 0.0150006 });
+  assert.equal(word(calls.pop().parameter, 0), 999_850_000_000n);
+  quoted = '1000000';
+  v3 = true;
+  await cap.swapV3({ action: 'execute', from_token: 'TRX', to_token: TOKEN, amount: '5000000', slippage: 0.015 });
+  const p = calls[1].parameter;
+  const first = 128 + Number(word(p, 2)) * 2;
+  assert.equal(BigInt('0x' + p.slice(first + 72 + 6 * 64, first + 72 + 7 * 64)), 999_850n); // exactInputSingle(…, amountOutMinimum, …)
+});
+
+test('a quote of nothing, or without its output, is no estimate', async () => {
+  for (const amountOutRaw of ['0', undefined, '', 'abc']) {
+    for (const v3 of [false, true]) {
+      stubFetch({ routerUniversal: () => ({ code: 0, message: 'ok', data: [{
+        amountOut: '0', amountOutRaw, tokens: v3 ? [TRX_PLACEHOLDER, NILE_WTRX, TOKEN] : [TRX_PLACEHOLDER, TOKEN], symbols: [],
+        poolVersions: v3 ? ['v2', 'v3'] : ['v2'], poolFees: v3 ? ['0', '3000', '0'] : ['0', '0'],
+      }] }) });
+      const estimate = { action: 'estimate', from_token: 'TRX', to_token: TOKEN, amount: '1000000' };
+      await assert.rejects(v3 ? capabilityWith().swapV3(estimate) : capabilityWith().swap(estimate), /quotes no usable output/, `${amountOutRaw} v3=${v3}`);
+    }
+  }
+});
+
+test('a V3 pool the quote service does not quote is looked up, and its swap quoted by simulating it before anything is signed', async () => {
+  const calls = [];
+  const wallet = fakeWallet();
+  // the service quotes its best routes: the pool of fee tier 500, not the one of 3000
+  const routes = {
+    routerUniversal: () => ({ code: 0, message: 'ok', data: [{
+      amountOut: '1', amountOutRaw: '303861', tokens: [TRX_PLACEHOLDER, NILE_WTRX, TOKEN], symbols: [], poolVersions: ['v2', 'v3'], poolFees: ['0', '500', '0'],
+    }] }),
+    triggersmartcontract: (body) => { calls.push(body); return { transaction: { txID: TX_ID, raw_data: { contract: [] } } }; },
+    broadcasttransaction: () => ({ result: true, txid: TX_ID }),
+  };
+  const swap = (action, extra = {}) => capabilityWith(wallet).swapV3({ action, from_token: 'TRX', to_token: TOKEN, amount: '1000000', ...extra });
+  const minimum = () => { const p = calls.at(-1).parameter; const first = 128 + Number(word(p, 2)) * 2; return BigInt('0x' + p.slice(first + 72 + 6 * 64, first + 72 + 7 * 64)); };
+  // no such pool: said so
+  stubFetch(routes);
+  await assert.rejects(swap('estimate'), /No SunSwap V3 pool with fee tier 3000 found/);
+  await assert.rejects(swap('execute'), /No SunSwap V3 pool with fee tier 3000 found/);
+  // the pool exists: no estimate for it, said as that — and the swap goes, quoted by its simulation
+  stubFetch({ ...routes, v3Pool: () => addressToHex(B), simulated: () => ({ out: 303_096n }) });
+  await assert.rejects(swap('estimate'), new RegExp(`pool with fee tier 3000 .* exists \\(${B}\\), but the quote service only quotes its best routes`));
+  const done = await swap('execute', { slippage: 1 });
+  assert.equal(done.expected_out, '303096');
+  assert.equal(minimum(), 300_066n); // 303096 less 1 % (3030.96, rounded down)
+  assert.match(done.message, /fee tier 3000 \(quoted by simulating the swap\)/);
+  assert.equal(wallet.signed.length, 1);
+  // a quoted pool: the quote stands, and the simulation checks it — a swap that would deliver less than accepted is not signed
+  stubFetch({ ...routes, simulated: () => ({ out: 300_000n }) });
+  await assert.rejects(swap('execute', { fee_tier: 500 }), /would deliver 300000 as things are, less than the least accepted \(302342: 303861 quoted, 0\.5% slippage\).*The swap was not signed/);
+  stubFetch({ ...routes, simulated: () => ({ out: 303_000n }) });
+  assert.equal((await swap('execute', { fee_tier: 500 })).expected_out, '303861');
+  assert.equal(minimum(), 302_342n);
+  // with a price limit the service's quote (of the whole amount, without limit) is not the swap's: the simulation is
+  stubFetch({ ...routes, simulated: () => ({ out: 120_000n }) });
+  assert.match((await swap('estimate', { fee_tier: 500, sqrt_price_limit: '5' })).message, /This estimate is without the price limit/);
+  assert.equal((await swap('execute', { fee_tier: 500, sqrt_price_limit: '5' })).expected_out, '120000');
+  assert.equal(minimum(), 119_400n);
+  // a swap that would fail is not signed: a price limit that cannot be met, a call that reverts without a reason, no answer
+  const signed = wallet.signed.length;
+  const spl = '08c379a0' + (32).toString(16).padStart(64, '0') + (3).toString(16).padStart(64, '0') + Buffer.from('SPL').toString('hex').padEnd(64, '0');
+  for (const [response, told] of [
+    [{ constant_result: [spl], transaction: { ret: [{ ret: 'FAILED' }] }, result: { result: true, message: Buffer.from('REVERT opcode executed').toString('hex') } }, /would fail as things are \(SPL: the price limit \(sqrt_price_limit\) cannot be met\): the swap was not signed/],
+    [{ constant_result: [''], transaction: { ret: [{ ret: 'FAILED' }] }, result: { result: true, message: Buffer.from('REVERT opcode executed').toString('hex') } }, /would fail as things are \(REVERT opcode executed\): the swap was not signed/],
+    [{ result: {} }, /would fail as things are \(no reason given\): the swap was not signed/],
+  ]) {
+    stubFetch({ ...routes, simulated: () => ({ response }) });
+    await assert.rejects(swap('execute', { fee_tier: 500, sqrt_price_limit: '1' }), told);
+  }
+  stubFetch({ ...routes, simulated: () => ({ out: 0n }) });
+  await assert.rejects(swap('execute', { fee_tier: 500 }), /would deliver nothing as things are: the swap was not signed/);
+  assert.equal(wallet.signed.length, signed);
+});
+
+test('a request the node turns down for its rate limit is asked again after the suspension, not failed at once', async () => {
+  let asked = 0;
+  globalThis.fetch = async () => (++asked < 3
+    ? { ok: false, status: 429, statusText: 'Too Many Requests', text: async () => '{"Error":"request credit rate exceeded, and the query server is suspended for 0 s."}' }
+    : json({ address: A, balance: 7_000_000 }));
+  const account = await capabilityWith().getAccount(A);
+  assert.equal(account.balance_sun, 7_000_000);
+  assert.equal(asked >= 3, true);
+  // …twice at most
+  asked = -100;
+  await assert.rejects(capabilityWith().getAccount(A), /TronGrid POST \/wallet\/getaccount.* → 429/);
+});
+
+test('an answer about another transaction, or a failed lookup, is not told as this transaction or as an empty account', async () => {
+  const other = 'cd'.repeat(32);
+  stubFetch({ gettransactionbyid: () => ({ txID: other, raw_data: { contract: [] } }), gettransactioninfobyid: () => ({}) });
+  await assert.rejects(capabilityWith().getTransaction(TX_ID), new RegExp(`The node answered with another transaction \\(${other}\\) than the one asked for \\(${TX_ID}\\)`));
+  stubFetch({ gettransactionbyid: () => ({}), gettransactioninfobyid: () => ({ id: other, blockNumber: 5 }) });
+  await assert.rejects(capabilityWith().getTransaction(TX_ID), /The node answered with another transaction info/);
+  // TronGrid's account API fails with HTTP 200 and "success: false"
+  stubFetch({ '/v1/accounts/': () => ({ success: false, error: 'request rate exceeded' }) });
+  await assert.rejects(capabilityWith().getTokens(A), /TronGrid GET \/v1\/accounts\/.* failed: request rate exceeded/);
+  await assert.rejects(capabilityWith().getHistory({ address: A }), /TronGrid GET \/v1\/accounts\/.*\/transactions.* failed: request rate exceeded/);
+});
+
 test('a V3 swap from TRX refunds unspent TRX in the same transaction: multicall(exactInputSingle, refundETH)', async () => {
   const calls = [];
   const route = (from, to) => ({
@@ -1148,8 +1365,9 @@ test('a swap waits for an earlier transaction without an outcome: found on-chain
   infoLookup = () => ({});
   chainTime = 61_000;
   await assert.rejects(sell(), new RegExp(`Transaction ${TX_ID}, sent earlier, has no outcome yet`));
-  // a minute past it without it: settled
+  // a minute past it without it: settled — the swap is sent anew (and runs at once)
   chainTime = 61_001;
+  infoLookup = () => (wallet.signed.length >= 2 ? { id: TX_ID, blockNumber: 9, receipt: { result: 'SUCCESS' } } : {});
   await sell();
   assert.equal(wallet.signed.length, 2);
 });
@@ -1439,7 +1657,7 @@ for (const [label, answer] of [['an empty object', {}], ['null', null], ['an unm
   });
 }
 
-test('an unsettled transaction past its expiration is kept when the other lookup still finds it', async () => {
+test('an unsettled transaction past its expiration that the other lookup still finds is on-chain: told once, then the next goes ahead', async () => {
   let broadcastFails = true;
   let seenByNode = true;
   const wallet = fakeWallet();
@@ -1457,9 +1675,9 @@ test('an unsettled transaction past its expiration is kept when the other lookup
   const cap = capabilityWith(wallet);
   await assert.rejects(cap.send({ to: B, amount: '1' }), /The outcome is unknown/);
   broadcastFails = false;
-  await assert.rejects(cap.send({ to: B, amount: '1' }), new RegExp(`Transaction ${TX_ID}, sent earlier, has no outcome yet`));
+  // on-chain by the other lookup: told so once (a node that keeps no receipts would hold up every later transaction for good)
+  await assert.rejects(cap.send({ to: B, amount: '1' }), new RegExp(`Transaction ${TX_ID}, sent earlier without a known outcome, is on-chain, but this node gives no receipt for it`));
   assert.equal(wallet.signed.length, 1);
-  seenByNode = false;
   await cap.send({ to: B, amount: '1' });
   assert.equal(wallet.signed.length, 2);
 });
@@ -2041,6 +2259,210 @@ test('chain_get_tx says when it could not check whether a token is an NFT, and c
   assert.equal(tx.note, undefined);
 });
 
+test('a multisig transaction is told as created only when the node returned the one asked for', async () => {
+  const transferTo = (to, amount = 1, permission = 2) => ({
+    type: 'TransferContract', parameter: { value: { owner_address: A, to_address: to, amount } }, ...(permission ? { Permission_id: permission } : {}),
+  });
+  // The transfer asked for, in what is shown (see stubFetch) and in the raw bytes that are signed
+  // (a node's transaction expires a minute after the latest block)
+  const NOW = Date.now();
+  const EXPIRES = NOW + 60_000;
+  const asRaw = (rawHex, contract = [], expiration = EXPIRES) => ({ txID: txIdOf(rawHex), raw_data_hex: rawHex, raw_data: { contract, expiration } });
+  const raw = (owner, to, amount, permission, expiration = EXPIRES) => rawTransfer(owner, to, amount, permission, expiration);
+  let answer = () => asRaw(raw(A, B, 1, 2));
+  const routes = { '/wallet/createtransaction': () => answer(), '/wallet/getblock': () => ({ block_header: { raw_data: { timestamp: NOW } } }) };
+  stubFetch(routes);
+  const cap = capabilityWith();
+  const created = await cap.createMultisigTx({ to: B, amount_sun: 1 });
+  // given the time for others to sign it: 23 hours by the chain's time, in what is shown and in the raw bytes alike
+  const kept = raw(A, B, 1, 2, NOW + 23 * 3600_000);
+  assert.equal(created.transaction.raw_data_hex, kept);
+  assert.equal(created.transaction.raw_data.expiration, NOW + 23 * 3600_000);
+  assert.equal(created.tx_id, createHash('sha256').update(Buffer.from(kept, 'hex')).digest('hex'));
+  assert.equal(created.transaction.txID, created.tx_id);
+  assert.equal(created.from, A);
+  assert.equal(created.expires_at, new Date(NOW + 23 * 3600_000).toISOString());
+  // a transaction the node returns expired already (the same one again, two minutes later) is not passed on
+  answer = () => asRaw(raw(A, B, 1, 2, NOW - 120_000), [], NOW - 120_000);
+  await assert.rejects(cap.createMultisigTx({ to: B, amount_sun: 1 }), /has expired already \(.*\): nothing was created/);
+  // a permission the account does not have: the node would build the transfer all the same
+  answer = () => asRaw(raw(A, B, 1, 99));
+  await assert.rejects(cap.createMultisigTx({ to: B, amount_sun: 1, permission_id: 99 }), new RegExp(`Account ${A} has no active permission 99 \\(it has: 2\\)\\. Nothing was created`));
+  // a node of another network than this server is set for
+  stubFetch({ ...routes, getblockbynum: () => ({ blockID: MAINNET_GENESIS }) });
+  answer = () => asRaw(raw(A, B, 1, 2));
+  await assert.rejects(capabilityWith().createMultisigTx({ to: B, amount_sun: 1 }), /TL_TRONGRID_URL serves mainnet, but this server is configured for nile/);
+  stubFetch(routes);
+  // what is shown is the transfer asked for, the raw bytes — which the co-signers sign — are another, or none
+  for (const [rawHex, differs] of [[raw(A, TOKEN, 999_000_000, 2), 'to_address, amount'], [raw(B, B, 1, 2), 'owner_address'],
+    [raw(A, B, 1, 0), 'Permission_id'], [raw(A, B, 1, 3), 'Permission_id'],
+    ['0a02abab', 'expiration, its type, its kind, owner_address, to_address, amount, Permission_id'],
+    // the bytes hold no expiration (they would have expired at once, whatever is shown)
+    ['0a02abab' + raw(A, B, 1, 2).slice(raw(A, B, 1, 2).indexOf('5a', 10)), 'expiration'],
+    // …or a memo that is not shown
+    [raw(A, B, 1, 2).replace(/5a(?=[0-9a-f]{2}08011)/, '5202abab5a'), 'data (a memo)'],
+    [raw(A, B, 1, 2) + raw(A, TOKEN, 5, 2).slice(22), 'field 11 is there 2 times']]) {
+    answer = () => asRaw(rawHex);
+    await assert.rejects(cap.createMultisigTx({ to: B, amount_sun: 1 }),
+      (error) => error.message === `The raw transaction the node returned — what would be signed — is not the transfer it shows (${differs}): nothing was created, and there is nothing to pass on for signing.`,
+      differs);
+  }
+  assert.deepEqual(created.transaction.raw_data.contract[0].parameter.value, transferTo(B).parameter.value);
+  assert.equal(created.transaction.raw_data.contract[0].Permission_id, 2);
+  // nothing came back
+  answer = () => ({});
+  await assert.rejects(cap.createMultisigTx({ to: B, amount_sun: 1 }), /The node returned no transaction .*nothing was created, and there is nothing to pass on for signing/);
+  // the node refused (its message comes as hex)
+  const refusedHex = Buffer.from('Validate TransferContract error, balance is not sufficient.').toString('hex');
+  for (const refusal of [
+    { result: { code: 'CONTRACT_VALIDATE_ERROR', message: refusedHex } },
+    { code: 'CONTRACT_VALIDATE_ERROR', message: refusedHex },
+    { result: { result: false } },
+  ]) {
+    answer = () => refusal;
+    await assert.rejects(cap.createMultisigTx({ to: B, amount_sun: 1 }), /The node did not create the transaction: .*Nothing was created/, JSON.stringify(refusal));
+  }
+  answer = () => ({ result: { code: 'CONTRACT_VALIDATE_ERROR', message: refusedHex } });
+  await assert.rejects(cap.createMultisigTx({ to: B, amount_sun: 1 }), /balance is not sufficient/);
+  answer = () => ({ Error: 'class org.tron.core.exception.ContractValidateException : no OwnerAccount' });
+  await assert.rejects(cap.createMultisigTx({ to: B, amount_sun: 1 }), /no OwnerAccount/);
+  // an id that is not the raw transaction's, or a transaction without contents
+  answer = () => ({ txID: 'ab'.repeat(32), raw_data_hex: '0a02abab', raw_data: { contract: [transferTo(B)] } });
+  await assert.rejects(cap.createMultisigTx({ to: B, amount_sun: 1 }), /The node returned no transaction/);
+  answer = () => ({ txID: TX_ID, raw_data: {} });
+  await assert.rejects(cap.createMultisigTx({ to: B, amount_sun: 1 }), /without its contents: nothing was created/);
+  // another transaction than the one asked for: another recipient, amount, or permission
+  for (const [other, differs] of [[transferTo(TOKEN), 'to_address'], [transferTo(B, 999_000_000), 'amount'], [transferTo(B, 1, 0), 'Permission_id'],
+    [{ ...transferTo(B), type: 'TransferAssetContract' }, 'its kind']]) {
+    answer = () => ({ txID: TX_ID, raw_data: { contract: [other] } });
+    await assert.rejects(cap.createMultisigTx({ to: B, amount_sun: 1 }),
+      new RegExp(`The node built another transaction than the one asked for \\(${differs}.*\\): nothing was created`), differs);
+  }
+});
+
+test('nothing is signed when the node built another transaction than the one asked for', async () => {
+  const wallet = fakeWallet();
+  const cap = capabilityWith(wallet);
+  const built = (type, value) => ({ txID: TX_ID, raw_data: { contract: [{ type, parameter: { value } }] } });
+  const another = /The node built another transaction than the one asked for \((.*)\): nothing was signed/;
+  const differs = async (run) => (await run().then(() => ['signed'], (error) => another.exec(error.message) ?? [error.message]))[1];
+  // 1 TRX to B asked; the node builds 999 TRX to someone else
+  stubFetch({ '/wallet/createtransaction': () => built('TransferContract', { owner_address: A, to_address: TOKEN, amount: 999_000_000 }) });
+  assert.equal(await differs(() => cap.send({ to: B, amount: '1' })), 'to_address, amount');
+  stubFetch({ '/wallet/createtransaction': () => built('TransferContract', { owner_address: B, to_address: B, amount: 1_000_000 }) });
+  assert.equal(await differs(() => cap.send({ to: B, amount: '1' })), 'owner_address');
+  // a stake for another resource, or of another amount; an unstake built as a stake
+  stubFetch({ freezebalancev2: () => built('FreezeBalanceV2Contract', { owner_address: A, frozen_balance: 1_000_000, resource: 'ENERGY' }) });
+  assert.equal(await differs(() => cap.stake({ action: 'freeze', amount_trx: 1 })), 'resource');
+  stubFetch({ freezebalancev2: () => built('FreezeBalanceV2Contract', { owner_address: A, frozen_balance: 5_000_000 }) });
+  assert.equal(await differs(() => cap.stake({ action: 'freeze', amount_trx: 1 })), 'frozen_balance');
+  stubFetch({ unfreezebalancev2: () => built('FreezeBalanceV2Contract', { owner_address: A, frozen_balance: 1_000_000 }) });
+  assert.match(await differs(() => cap.stake({ action: 'unfreeze', amount_trx: 1 })), /^its kind, FreezeBalanceV2Contract for UnfreezeBalanceV2Contract/);
+  // a delegation to another receiver, or locked when it was not asked to be
+  stubFetch({ '/wallet/delegateresource': () => built('DelegateResourceContract', { owner_address: A, receiver_address: TOKEN, balance: 1_000_000 }) });
+  assert.equal(await differs(() => cap.resource({ action: 'delegate', receiver: B, amount_trx: 1 })), 'receiver_address');
+  stubFetch({ '/wallet/delegateresource': () => built('DelegateResourceContract', { owner_address: A, receiver_address: B, balance: 1_000_000, lock: true }) });
+  assert.equal(await differs(() => cap.resource({ action: 'delegate', receiver: B, amount_trx: 1 })), 'lock');
+  // a token transfer built for another token, with other call data, or with TRX attached
+  const word = (hex) => hex.padStart(64, '0');
+  const transferData = (to, amount) => 'a9059cbb' + word(addressToHex(to).slice(2)) + word(amount.toString(16));
+  const call = (value) => ({ result: { result: true }, transaction: built('TriggerSmartContract', { owner_address: A, contract_address: TOKEN, data: transferData(B, 5n), ...value }) });
+  const sendToken = () => cap.send({ to: B, amount: '5', token_type: 'TRC20', contract_address: TOKEN });
+  stubFetch({ triggersmartcontract: () => call({ contract_address: NILE_WTRX }) });
+  assert.equal(await differs(sendToken), 'contract_address');
+  stubFetch({ triggersmartcontract: () => call({ data: transferData(TOKEN, 5n) }) });
+  assert.equal(await differs(sendToken), 'data');
+  stubFetch({ triggersmartcontract: () => call({ data: transferData(B, 5_000_000n) }) });
+  assert.equal(await differs(sendToken), 'data');
+  stubFetch({ triggersmartcontract: () => call({ call_value: 7 }) });
+  assert.equal(await differs(sendToken), 'call_value');
+  // …or sending something that was not asked for along with it (a TRC10 token)
+  stubFetch({ triggersmartcontract: () => call({ call_token_value: 5_000_000, token_id: 1002000 }) });
+  assert.equal(await differs(sendToken), 'call_token_value, token_id');
+  // …or allowed to burn more in fees than was asked for (100 TRX), or with no limit told
+  const withLimit = (limit) => { const answer = call({}); if (limit !== undefined) answer.transaction.raw_data.fee_limit = limit; else answer.transaction.raw_data.fee_limit = undefined; return answer; };
+  stubFetch({ triggersmartcontract: () => withLimit(15_000_000_000) });
+  assert.equal(await differs(sendToken), 'fee_limit');
+  stubFetch({ triggersmartcontract: () => withLimit(undefined) });
+  assert.equal(await differs(sendToken), 'fee_limit');
+  // (with the limit asked for it is signed: see the TRC20 transfer test)
+  // a permission update that adds a signer, or lowers the threshold
+  const permission = (actives, owner = { threshold: 1, keys: [{ address: A, weight: 1 }] }) => built('AccountPermissionUpdateContract', { owner_address: A, owner, actives });
+  const setup = () => cap.setupMultisig({ cosigner_addresses: [B], threshold: 2 });
+  const signersAndThresholds = /another permission update than the one asked for \(its signers, thresholds or what they may sign\): nothing was signed/;
+  const OPERATIONS = '7fff1fc0033ec00f000000000000000000000000000000000000000000000000';
+  const both = [{ address: A, weight: 1 }, { address: B, weight: 1 }];
+  for (const lying of [
+    permission([{ threshold: 2, operations: OPERATIONS, keys: [...both, { address: TOKEN, weight: 1 }] }]),
+    permission([{ threshold: 1, operations: OPERATIONS, keys: both }]),
+    permission([{ threshold: 2, operations: OPERATIONS, keys: [{ address: A, weight: 1 }, { address: B, weight: 2 }] }]),
+    permission([{ threshold: 2, operations: OPERATIONS, keys: both }], { threshold: 1, keys: [{ address: TOKEN, weight: 1 }] }),
+    permission([{ threshold: 2, operations: OPERATIONS, keys: both }, { threshold: 1, operations: OPERATIONS, keys: [{ address: TOKEN, weight: 1 }] }]),
+    // the signers asked for, allowed to sign everything (a change of permissions too)
+    permission([{ threshold: 2, operations: 'f'.repeat(64), keys: both }]),
+  ]) {
+    stubFetch({ accountpermissionupdate: () => lying });
+    await assert.rejects(setup(), signersAndThresholds);
+  }
+  assert.equal(wallet.signed.length, 0);
+});
+
+test('a swap that went through is told as done whatever the quote left out: no failure after the broadcast, no second swap', async () => {
+  for (const [label, run, extra] of [
+    ['V2', (cap) => cap.swap({ action: 'execute', from_token: 'TRX', to_token: TOKEN, amount: '1000000' }), { poolVersions: ['v2', 'v2'] }],
+    ['V3', (cap) => cap.swapV3({ action: 'execute', from_token: 'TRX', to_token: TOKEN, amount: '1000000' }), { poolVersions: ['v2', 'v3'], poolFees: ['0', '3000', '0'] }],
+  ]) {
+    for (const left of ['symbols', 'poolVersions']) {
+      const wallet = fakeWallet();
+      let broadcasts = 0;
+      const route = { amountOut: '1', amountOutRaw: '1000', tokens: [TRX_PLACEHOLDER, NILE_WTRX, TOKEN], symbols: ['TRX', 'WTRX', 'JST'], ...extra };
+      // the quote service leaves the names out of its answer; the route itself is whole
+      if (left === 'symbols') delete route.symbols;
+      stubFetch({
+        routerUniversal: () => ({ code: 0, message: 'ok', data: [route] }),
+        triggersmartcontract: () => ({ transaction: { txID: TX_ID, raw_data: { contract: [] } } }),
+        broadcasttransaction: () => { broadcasts++; return { result: true, txid: TX_ID }; },
+      });
+      const result = await run(capabilityWith(wallet)).then((r) => r, (error) => error);
+      // either told as done, or refused before anything was signed — never signed, broadcast and told as failed
+      if (result instanceof Error) {
+        assert.deepEqual([wallet.signed.length, broadcasts], [0, 0], `${label} without ${left}: ${result.message}`);
+      } else {
+        assert.equal(result.tx_id, TX_ID, `${label} without ${left}`);
+        assert.match(result.message, /^Route: /, `${label} without ${left}`);
+      }
+    }
+  }
+});
+
+test('a swap\'s deadline is twenty minutes by the chain\'s time, not by this machine\'s clock', async () => {
+  // the chain is an hour behind this machine (or this machine an hour ahead)
+  const chainNow = Date.now() - 3_600_000;
+  const calls = [];
+  stubFetch({
+    routerUniversal: () => ({
+      code: 0, message: 'ok',
+      data: [{ amountOut: '1', amountOutRaw: '1000', tokens: [TRX_PLACEHOLDER, NILE_WTRX, TOKEN], symbols: ['TRX', 'WTRX', 'JST'], poolVersions: ['v2', 'v2'], poolFees: ['0', '3000', '0'] }],
+    }),
+    '/wallet/getblock': () => ({ block_header: { raw_data: { timestamp: chainNow } } }),
+    triggersmartcontract: (body) => { calls.push(body); return { transaction: { txID: TX_ID, raw_data: { contract: [] } } }; },
+    broadcasttransaction: () => ({ result: true, txid: TX_ID }),
+  });
+  await capabilityWith().swap({ action: 'execute', from_token: 'TRX', to_token: TOKEN, amount: '1000000' });
+  // swapExactETHForTokens(amountOutMin, path, to, deadline): the deadline is its fourth word
+  const deadline = Number(BigInt('0x' + calls[0].parameter.slice(64 * 3, 64 * 4)));
+  assert.equal(deadline, Math.floor(chainNow / 1000) + 1200);
+  // without the chain's time, nothing is signed
+  const wallet = fakeWallet();
+  stubFetch({
+    routerUniversal: () => ({ code: 0, message: 'ok', data: [{ amountOut: '1', amountOutRaw: '1000', tokens: [TRX_PLACEHOLDER, NILE_WTRX, TOKEN], symbols: ['TRX', 'WTRX', 'JST'], poolVersions: ['v2', 'v2'] }] }),
+    '/wallet/getblock': () => { throw new Error('429 Too Many Requests'); },
+    getnowblock: () => { throw new Error('429 Too Many Requests'); },
+  });
+  await assert.rejects(capabilityWith(wallet).swap({ action: 'execute', from_token: 'TRX', to_token: TOKEN, amount: '1000000' }), /429/);
+  assert.equal(wallet.signed.length, 0);
+});
+
 test('an estimate needs no wallet: it does not connect to TronLink', async () => {
   const wallet = fakeWallet({ getAddress: async () => assert.fail('an estimate must not connect the wallet') });
   const route = { amountOut: '1', amountOutRaw: '1000', tokens: [TRX_PLACEHOLDER, NILE_WTRX, TOKEN], symbols: ['TRX', 'WTRX', 'JST'], poolVersions: ['v2', 'v3'], poolFees: ['0', '3000', '0'] };
@@ -2142,7 +2564,7 @@ test('undelegating reports the account the resource is taken back from', async (
     broadcasttransaction: () => ({ result: true, txid: TX_ID }),
   });
   const result = await capabilityWith().resource({ action: 'undelegate', receiver: B, amount_trx: 1 });
-  assert.match(result.message, new RegExp(`^undelegate 1 TRX BANDWIDTH from ${B}$`));
+  assert.match(result.message, new RegExp(`^undelegate 1 TRX BANDWIDTH from ${B}, account ${A}$`));
 });
 
 test('the multisig active permission allows Stake 2.0, but not changing permissions', async () => {
@@ -2216,14 +2638,14 @@ test('a TRX transfer is built from this account to the recipient, in SUN, and th
   assert.deepEqual(built, { owner_address: A, to_address: B, amount: 1_500_000, visible: true });
   assert.equal(wallet.signed.length, 1);
   assert.equal(wallet.signed[0].txID, TX_ID);
-  assert.deepEqual(result, { success: true, tx_id: TX_ID, message: `Sent 1.5 TRX to ${B}` });
+  assert.deepEqual(result, { success: true, tx_id: TX_ID, message: `Sent 1.5 TRX to ${B}, from account ${A}` });
 });
 
 test('a TRC20 transfer calls transfer(recipient, amount) on the token contract', async () => {
   let call;
   stubFetch({
     triggersmartcontract: (body) => { call = body; return { result: { result: true }, transaction: unsigned() }; },
-    gettransactioninfobyid: () => ({ id: TX_ID, blockNumber: 1, receipt: { result: 'SUCCESS' } }),
+    gettransactioninfobyid: () => ({ id: TX_ID, blockNumber: 1, receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B, 2_500_000n)] }),
     ...accepted,
   });
   await capabilityWith().send({ to: B, amount: '2500000', token_type: 'TRC20', contract_address: TOKEN });
@@ -2254,7 +2676,7 @@ for (const [action, route, field] of [['freeze', 'freezebalancev2', 'frozen_bala
     const result = await capabilityWith(wallet).stake({ action, amount_trx: 2, resource: 'ENERGY' });
     assert.deepEqual(built, { owner_address: A, [field]: 2_000_000, resource: 'ENERGY', visible: true });
     assert.equal(wallet.signed.length, 1);
-    assert.deepEqual(result, { success: true, tx_id: TX_ID, message: `${action} 2 TRX for ENERGY` });
+    assert.deepEqual(result, { success: true, tx_id: TX_ID, message: `${action} 2 TRX for ENERGY, account ${A}` });
   });
 }
 
@@ -2267,7 +2689,7 @@ test('a delegation is built for the receiver, in SUN, unlocked unless asked othe
   assert.deepEqual(built[0], { owner_address: A, receiver_address: B, balance: 3_000_000, resource: 'BANDWIDTH', lock: false, visible: true });
   assert.equal(built[1].resource, 'ENERGY');
   assert.equal(built[1].lock, true);
-  assert.deepEqual(result, { success: true, tx_id: TX_ID, message: `delegate 3 TRX BANDWIDTH to ${B}` });
+  assert.deepEqual(result, { success: true, tx_id: TX_ID, message: `delegate 3 TRX BANDWIDTH to ${B}, account ${A}` });
 });
 
 test('the transaction given to the wallet stays valid for the confirmation window, and that one is broadcast', async () => {
@@ -2359,4 +2781,361 @@ test('the TronGrid API key is sent with every request to the node, and only when
   record({ '/wallet/createtransaction': unsigned, ...accepted });
   await capabilityWith().send({ to: B, amount: '1' });
   assert.ok(seen.every((key) => key === undefined), JSON.stringify(seen));
+});
+
+test('a call is made for the account selected when it is made: one selected since the last answer, or while the call waited, gets nothing prepared', async () => {
+  const built = [];
+  stubFetch({ '/wallet/createtransaction': (body) => { built.push(body.owner_address); return unsigned(); }, ...accepted,
+    freezebalancev2: (body) => { built.push(body.owner_address); return unsigned(); } });
+  let selected = A;
+  const cap = capabilityWith(fakeWallet({ getAddress: async () => selected }));
+  // the client looked at A; the account is then switched in TronLink
+  assert.equal((await cap.getAddress()).address, A);
+  selected = B;
+  await assert.rejects(cap.stake({ action: 'freeze', amount_trx: 1 }), new RegExp(`changed from ${A} to ${B}: nothing was prepared or sent\\. Call again to act for ${B}`));
+  assert.deepEqual(built, []);
+  // told so, the client asks again: for B
+  await cap.stake({ action: 'freeze', amount_trx: 1 });
+  assert.deepEqual(built, [B]);
+  // a transfer waiting behind another one keeps to the account it was made for
+  let confirm;
+  const slow = capabilityWith(fakeWallet({
+    getAddress: async () => selected,
+    // (the first is confirmed after a while; any other at once)
+    signTransaction: (tx) => (confirm ? { ...tx, signature: ['sig'] } : new Promise((resolve) => { confirm = () => resolve({ ...tx, signature: ['sig'] }); })),
+  }));
+  selected = A;
+  const first = slow.send({ to: B, amount: '1' });
+  const second = slow.send({ to: TOKEN, amount: '2' });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  selected = B;
+  confirm();
+  await first;
+  await assert.rejects(second, new RegExp(`changed from ${A} to ${B} while this call waited for an earlier transaction: it was made for ${A}, so nothing was prepared or sent`));
+  assert.deepEqual(built, [B, A]);
+});
+
+test('a transfer the node took is waited for until a block holds it, before the next one is checked against the balance', async () => {
+  let inBlock = false;
+  let balance = 100_000_000;
+  const asked = [];
+  stubFetch({
+    '/wallet/createtransaction': () => ({ txID: TX_ID, raw_data: { contract: [], expiration: Date.now() + 60_000 } }),
+    broadcasttransaction: () => { setTimeout(() => { inBlock = true; balance = 40_000_000; }, 100); return { result: true, txid: TX_ID }; },
+    gettransactioninfobyid: () => { asked.push(inBlock); return inBlock ? { id: TX_ID, blockNumber: 7 } : {}; },
+    '/wallet/getaccount': () => ({ address: A, balance }),
+  });
+  const wallet = fakeWallet();
+  const cap = capabilityWith(wallet);
+  await cap.send({ to: B, amount: '60' });
+  // at once: the node's balance still counts the 60 TRX on their way out
+  await assert.rejects(cap.send({ to: TOKEN, amount: '60' }), /Insufficient balance: have 40000000, need 60000000/);
+  assert.deepEqual(asked, [false, true]);
+  assert.equal(wallet.signed.length, 1);
+  // a node that keeps no receipts: the transaction itself, found in a block, is enough
+  inBlock = false;
+  balance = 100_000_000;
+  stubFetch({
+    '/wallet/createtransaction': () => unsigned(),
+    broadcasttransaction: () => ({ result: true, txid: TX_ID }),
+    gettransactioninfobyid: () => ({}),
+    gettransactionbyid: () => ({ txID: TX_ID }),
+    '/wallet/getaccount': () => ({ address: A, balance }),
+  });
+  const plain = capabilityWith();
+  await plain.send({ to: B, amount: '60' });
+  await plain.send({ to: TOKEN, amount: '30' });
+});
+
+test('the receipt of another transaction is not taken for this one\'s', async () => {
+  const other = 'cd'.repeat(32);
+  stubFetch({
+    triggersmartcontract: () => ({ result: { result: true }, transaction: unsigned() }),
+    ...accepted,
+    gettransactioninfobyid: () => ({ id: other, blockNumber: 5, receipt: { result: 'SUCCESS' } }),
+  });
+  const result = await capabilityWith().send({ to: B, amount: '5', token_type: 'TRC20', contract_address: TOKEN });
+  assert.equal(result.status, 'pending');
+});
+
+test('a transfer for co-signers is not created under a permission that may not sign a transfer', async () => {
+  const VOTES_ONLY = '10'.padEnd(64, '0'); // VoteWitnessContract (4) alone
+  stubFetch({
+    '/wallet/getaccount': () => ({ address: A, balance: 1e9, active_permission: [{ id: 2, operations: VOTES_ONLY }, { id: 3 }] }),
+    '/wallet/createtransaction': () => { throw new Error('nothing is to be built'); },
+  });
+  await assert.rejects(capabilityWith().createMultisigTx({ to: B, amount_sun: 1 }),
+    new RegExp(`Active permission 2 of account ${A} may not sign a transfer of TRX \\(its operations: ${VOTES_ONLY}\\).*Nothing was created`));
+  await assert.rejects(capabilityWith().createMultisigTx({ to: B, amount_sun: 1, permission_id: 3 }), /may not sign a transfer of TRX \(its operations: none given\)/);
+});
+
+test('an answer without the list asked for is a failed query, a rate limit is waited out, and a balance keeps all its digits', async () => {
+  // an empty object is no account without tokens, and no history without transactions
+  stubFetch({ '/v1/accounts/': () => ({}) });
+  await assert.rejects(capabilityWith().getTokens(A), /TronGrid GET \/v1\/accounts\/.* failed: no usable answer/);
+  await assert.rejects(capabilityWith().getHistory({ address: A }), /TronGrid GET \/v1\/accounts\/.*\/transactions failed: no usable answer/);
+  // HTTP 429 on a GET, then the answer; the TRC10 balance is above 2^53
+  let turnedDown = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/v1/accounts/') && turnedDown++ < 2) {
+      return { ok: false, status: 429, statusText: 'Too Many Requests', text: async () => 'the query server is suspended for 0 s.' };
+    }
+    const text = String(url).includes('/v1/accounts/') ? '{"data":[],"success":true}' : '{"address":"x","assetV2":[{"key":"1002000","value":9007199254740993}]}';
+    return { ok: true, status: 200, json: async () => JSON.parse(text), text: async () => text };
+  };
+  const tokens = await capabilityWith().getTokens(A);
+  assert.equal(turnedDown, 3);
+  assert.deepEqual(tokens.trc10, [{ token_id: '1002000', name: '1002000', balance: '9007199254740993' }]);
+});
+
+test('a multisig setup is not put to the wallet by an account without the 100 TRX it costs', async () => {
+  stubFetch({ '/wallet/getaccount': () => ({ address: A, balance: 99_999_999 }) });
+  const wallet = fakeWallet();
+  await assert.rejects(capabilityWith(wallet).setupMultisig({ cosigner_addresses: [B], threshold: 2 }), /Insufficient balance: have 99999999, need 100000000/);
+  assert.equal(wallet.signed.length, 0);
+});
+
+test('a transfer the node took long ago and no block ever held is not waited for: it has expired', async () => {
+  let lookups = 0;
+  stubFetch({
+    '/wallet/createtransaction': () => unsigned(), // (expired long ago, by the chain's time)
+    ...accepted,
+    gettransactioninfobyid: () => { lookups++; return {}; },
+    gettransactionbyid: () => ({}),
+  });
+  const cap = capabilityWith();
+  await cap.send({ to: B, amount: '1' });
+  const started = Date.now();
+  await cap.send({ to: B, amount: '1' });
+  assert.equal(lookups, 1);
+  assert.equal(Date.now() - started < 1000, true);
+});
+
+test('calls made side by side after the account was switched are all refused once; a connect call that told the new account settles it', async () => {
+  stubFetch({ '/wallet/createtransaction': () => unsigned(), ...accepted });
+  let selected = A;
+  const cap = capabilityWith(fakeWallet({ getAddress: async () => selected }));
+  await cap.getAddress();
+  selected = B;
+  const [first, second] = await Promise.allSettled([cap.send({ to: TOKEN, amount: '1' }), cap.send({ to: TOKEN, amount: '2' })]);
+  assert.match(first.reason?.message, new RegExp(`changed from ${A} to ${B}`));
+  assert.match(second.reason?.message, new RegExp(`changed from ${A} to ${B}`));
+  await cap.send({ to: TOKEN, amount: '1' });
+  // switched back, and told by tl_wallet_connect: no refusal
+  selected = A;
+  cap.accountTold(A);
+  await cap.send({ to: TOKEN, amount: '1' });
+});
+
+test('an approval the token would refuse is not signed to find that out', async () => {
+  const refused = '08c379a0' + (32).toString(16).padStart(64, '0') + (9).toString(16).padStart(64, '0') + Buffer.from('not zero!').toString('hex').padEnd(64, '0');
+  stubFetch({
+    routerUniversal: () => ({ code: 0, message: 'ok', data: [{ amountOut: '1', amountOutRaw: '1000000', tokens: [TOKEN, TRX_PLACEHOLDER], symbols: [], poolVersions: ['v2'], poolFees: ['0', '0'] }] }),
+    triggerconstantcontract: (body) => (body.function_selector === 'approve(address,uint256)'
+      ? { constant_result: [refused], transaction: { ret: [{ ret: 'FAILED' }] }, result: { result: true } }
+      : { constant_result: [(10).toString(16).padStart(64, '0')] }), // an allowance of 10 is left
+  });
+  const wallet = fakeWallet();
+  await assert.rejects(capabilityWith(wallet).swap({ action: 'execute', from_token: TOKEN, to_token: 'TRX', amount: '1000000' }),
+    /would refuse an allowance of 1000000 for the router \(not zero!\); its allowance now is 10 — some tokens take a new allowance only once the old one is 0.*Nothing was signed/);
+  assert.equal(wallet.signed.length, 0);
+});
+
+test('an earlier transaction found on-chain without a receipt: the refusal a cancelled client never saw is given again, not followed by a second transfer', async () => {
+  let broadcastFails = true;
+  const wallet = fakeWallet();
+  stubFetch({
+    '/wallet/createtransaction': () => ({ txID: TX_ID, raw_data: { contract: [], expiration: 1000 } }),
+    broadcasttransaction: () => { if (broadcastFails) throw new Error('socket hang up'); return { result: true, txid: TX_ID }; },
+    gettransactionbyid: () => (broadcastFails ? {} : { txID: TX_ID }),
+    gettransactioninfobyid: () => ({}),
+  });
+  const cap = capabilityWith(wallet);
+  await assert.rejects(cap.send({ to: B, amount: '1' }), /The outcome is unknown/);
+  broadcastFails = false;
+  const onChain = /is on-chain, but this node gives no receipt for it/;
+  const controller = new AbortController();
+  await assert.rejects(runWithRequestSignal(controller.signal, () => cap.send({ to: B, amount: '1' })), onChain);
+  controller.abort(); // that refusal never reached the client
+  await assert.rejects(cap.send({ to: B, amount: '1' }), onChain);
+  assert.equal(wallet.signed.length, 1);
+});
+
+test('a transfer is told by the id of the transaction that was signed, not by one the node names', async () => {
+  stubFetch({ '/wallet/createtransaction': () => unsigned(), broadcasttransaction: () => ({ result: true, txid: 'cd'.repeat(32) }) });
+  assert.equal((await capabilityWith().send({ to: B, amount: '1' })).tx_id, TX_ID);
+});
+
+test('a read does not settle a switch of account: the transfer after it is still refused once', async () => {
+  stubFetch({ '/wallet/createtransaction': () => unsigned(), ...accepted, getaccountresource: () => ({}) });
+  let selected = A;
+  const wallet = fakeWallet({ getAddress: async () => selected });
+  const cap = capabilityWith(wallet);
+  await cap.getAccount();
+  selected = B;
+  assert.equal((await cap.getAccount()).address, B); // as a flow does, before it sends
+  await assert.rejects(cap.send({ to: TOKEN, amount: '1' }), new RegExp(`changed from ${A} to ${B}`));
+  assert.equal(wallet.signed.length, 0);
+  await cap.send({ to: TOKEN, amount: '1' });
+});
+
+test('a rate limit is waited out for as long as the node says, also when it answers 403; a balance above 2^53 SUN keeps its digits', async () => {
+  const answers = [
+    { ok: false, status: 429, statusText: 'Too Many Requests', headers: new Headers({ 'retry-after': '1' }), text: async () => '' },
+    { ok: false, status: 403, statusText: 'Forbidden', headers: new Headers(), text: async () => '{"Error":"exceeds the frequency limit, and the query server is suspended for 0s"}' },
+  ];
+  const balance = '{"address":"x","balance":9007199254740993}';
+  globalThis.fetch = async () => answers.shift() ?? { ok: true, status: 200, json: async () => JSON.parse(balance), text: async () => balance };
+  const started = Date.now();
+  const account = await capabilityWith().getAccount(A);
+  assert.equal(Date.now() - started >= 1500, true); // 1 s asked for, and the half second on top
+  assert.equal(account.balance_trx, '9007199254.740993');
+  assert.equal(String(account.balance_sun), '9007199254740993');
+  // a refusal that is no rate limit is not asked again
+  let asked = 0;
+  globalThis.fetch = async () => { asked++; return { ok: false, status: 403, statusText: 'Forbidden', headers: new Headers(), text: async () => 'invalid api key' }; };
+  await assert.rejects(capabilityWith().getAccount(A), /→ 403: invalid api key/);
+  assert.equal(asked, 2); // (the account and its resources, once each)
+});
+
+test('amounts above 2^53 keep their digits in what is staked and in the history', async () => {
+  const big = '9007199254740993';
+  const text = (body) => ({ ok: true, status: 200, json: async () => JSON.parse(body), text: async () => body });
+  globalThis.fetch = async (url) => (String(url).includes('/v1/accounts/')
+    ? text(`{"success":true,"data":[{"txID":"ab","amount":${big}}]}`)
+    : text(`{"address":"x","frozenV2":[{"amount":${big}},{"type":"ENERGY","amount":1000000}],"delegated_frozenV2_balance_for_bandwidth":2}`));
+  const staking = await capabilityWith().getStakingInfo(A);
+  assert.equal(String(staking.frozen_bandwidth_sun), big);
+  assert.equal(staking.frozen_bandwidth_trx, '9007199254.740993');
+  assert.equal(staking.frozen_energy_sun, 1_000_000);
+  assert.equal(staking.total_frozen_trx, '9007199255.740995');
+  const history = await capabilityWith().getHistory({ address: A });
+  assert.equal(String(history.transactions[0].amount), big);
+});
+
+test('a transfer for co-signers waits for the multisig setup sent just before to be in a block', async () => {
+  let inBlock = false;
+  const setup = () => ({ txID: TX_ID, raw_data: { contract: [], expiration: Date.now() + 60_000 } });
+  const NOW = Date.now();
+  const transfer = rawTransfer(A, B, 1, 2, NOW + 60_000);
+  stubFetch({
+    accountpermissionupdate: () => setup(),
+    broadcasttransaction: () => { setTimeout(() => { inBlock = true; }, 100); return { result: true, txid: TX_ID }; },
+    gettransactioninfobyid: () => (inBlock ? { id: TX_ID, blockNumber: 3 } : {}),
+    gettransactionbyid: () => ({}),
+    // the permission is there once the setup is in a block
+    '/wallet/getaccount': () => ({ address: A, balance: 1e9, active_permission: inBlock ? [{ id: 2, operations: '7fff1fc0033ec00f'.padEnd(64, '0') }] : [] }),
+    '/wallet/createtransaction': () => ({ txID: txIdOf(transfer), raw_data_hex: transfer, raw_data: { contract: [], expiration: NOW + 60_000 } }),
+    '/wallet/getblock': () => ({ block_header: { raw_data: { timestamp: NOW } } }),
+  });
+  const cap = capabilityWith();
+  const done = await cap.setupMultisig({ cosigner_addresses: [B], threshold: 2 });
+  assert.match(done.message, /Once the transaction is in a block/);
+  const created = await cap.createMultisigTx({ to: B, amount_sun: 1 });
+  assert.equal(created.from, A);
+});
+
+test('an approval that would revert is not signed either when the node only names the outcome', async () => {
+  stubFetch({
+    routerUniversal: () => ({ code: 0, message: 'ok', data: [{ amountOut: '1', amountOutRaw: '1000000', tokens: [TOKEN, TRX_PLACEHOLDER], symbols: [], poolVersions: ['v2'], poolFees: ['0', '0'] }] }),
+    triggerconstantcontract: (body) => (body.function_selector === 'approve(address,uint256)'
+      ? { constant_result: [''], transaction: { ret: [{ contractRet: 'REVERT' }] }, result: { result: true } }
+      : { constant_result: [(0).toString(16).padStart(64, '0')] }),
+  });
+  const wallet = fakeWallet();
+  await assert.rejects(capabilityWith(wallet).swap({ action: 'execute', from_token: TOKEN, to_token: 'TRX', amount: '1000000' }), /would refuse an allowance of 1000000.*Nothing was signed/);
+  assert.equal(wallet.signed.length, 0);
+});
+
+test('two retries sent side by side after a transfer that went through: both are told so, neither sends it again', async () => {
+  let broadcastFails = true;
+  let landed = false;
+  const wallet = fakeWallet();
+  stubFetch({
+    '/wallet/createtransaction': () => ({ txID: TX_ID, raw_data: { contract: [], expiration: 1000 } }),
+    broadcasttransaction: () => { if (broadcastFails) throw new Error('socket hang up'); return { result: true, txid: TX_ID }; },
+    gettransactionbyid: () => ({}),
+    gettransactioninfobyid: () => (landed ? { id: TX_ID, blockNumber: 7 } : {}),
+  });
+  const cap = capabilityWith(wallet);
+  await assert.rejects(cap.send({ to: B, amount: '1' }), /The outcome is unknown/);
+  broadcastFails = false;
+  landed = true;
+  const [first, second] = await Promise.allSettled([cap.send({ to: B, amount: '1' }), cap.send({ to: B, amount: '1' })]);
+  assert.match(first.reason?.message, /already happened — do not send it again/);
+  assert.match(second.reason?.message, /already happened — do not send it again/);
+  assert.equal(wallet.signed.length, 1);
+  // a call made after that was read goes ahead
+  await cap.send({ to: B, amount: '1' });
+  assert.equal(wallet.signed.length, 2);
+});
+
+test('a switch of account told to a client that cancelled is told again to the next call', async () => {
+  stubFetch({ '/wallet/createtransaction': () => unsigned(), ...accepted });
+  let selected = A;
+  const wallet = fakeWallet({ getAddress: async () => selected });
+  const cap = capabilityWith(wallet);
+  await cap.getAddress();
+  selected = B;
+  const changed = new RegExp(`changed from ${A} to ${B}`);
+  const controller = new AbortController();
+  await assert.rejects(runWithRequestSignal(controller.signal, () => cap.send({ to: TOKEN, amount: '1' })), changed);
+  controller.abort(); // that refusal never reached the client
+  await assert.rejects(cap.send({ to: TOKEN, amount: '1' }), changed);
+  assert.equal(wallet.signed.length, 0);
+  await cap.send({ to: TOKEN, amount: '1' });
+});
+
+test('what a transaction is told to have done: tokens passed on through another account, a failure, an amount above 2^53', async () => {
+  const transferCall = 'a9059cbb' + addressToHex(B).slice(2).padStart(64, '0') + (100).toString(16).padStart(64, '0');
+  const call = { type: 'TriggerSmartContract', parameter: { value: { owner_address: addressToHex(A), contract_address: addressToHex(TOKEN), data: transferCall } } };
+  const text = (body) => ({ ok: true, status: 200, json: async () => JSON.parse(body), text: async () => body });
+  const answer = (tx, info) => { globalThis.fetch = async (url) => text(JSON.stringify(String(url).includes('gettransactioninfobyid') ? info : String(url).includes('gettransactionbyid') ? tx : { constant_result: ['0'.repeat(64)], result: { result: true } })); };
+  // the token takes the 100 into an account of its own, and passes 95 on
+  answer({ txID: TX_ID, raw_data: { contract: [call] }, ret: [{ contractRet: 'SUCCESS' }] },
+    { id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, TOKEN, 100n), transferLog(TOKEN, TOKEN, B, 95n)] });
+  assert.equal((await capabilityWith().getTransaction(TX_ID)).token_transfer.received, '95');
+  // a failure the node tells in the receipt only, or in the result of the whole
+  answer({ txID: TX_ID, raw_data: { contract: [call] }, ret: [{ contractRet: 'SUCCESS' }] }, { id: TX_ID, blockNumber: 7, receipt: { result: 'OUT_OF_ENERGY' } });
+  assert.equal((await capabilityWith().getTransaction(TX_ID)).result, 'OUT_OF_ENERGY');
+  answer({ txID: TX_ID, raw_data: { contract: [call] } }, { id: TX_ID, blockNumber: 7, result: 'FAILED' });
+  assert.equal((await capabilityWith().getTransaction(TX_ID)).result, 'FAILED');
+  // an amount of TRX above 2^53 SUN
+  globalThis.fetch = async (url) => text(String(url).includes('gettransactioninfobyid') ? `{"id":"${TX_ID}","blockNumber":7}`
+    : `{"txID":"${TX_ID}","raw_data":{"contract":[{"type":"TransferContract","parameter":{"value":{"amount":9007199254740993}}}]}}`);
+  assert.equal(String((await capabilityWith().getTransaction(TX_ID)).raw.raw_data.contract[0].parameter.value.amount), '9007199254740993');
+});
+
+test('a rate limit that names the time to ask again at is waited out until then', async () => {
+  let asked = 0;
+  globalThis.fetch = async () => (asked++ === 0
+    ? { ok: false, status: 429, statusText: 'Too Many Requests', headers: new Headers({ 'retry-after': new Date(Date.now() + 4000).toUTCString() }), text: async () => '' }
+    : json({ address: A, balance: 1 }));
+  const started = Date.now();
+  await capabilityWith().getAccount(A);
+  assert.equal(Date.now() - started >= 3000, true);
+});
+
+test('a V3 swap whose trial run ends in an error of the contract\'s own is not signed as one that delivers a great deal', async () => {
+  const quote = { code: 0, message: 'ok', data: [{ amountOut: '1', amountOutRaw: '1000000', tokens: [TRX_PLACEHOLDER, NILE_WTRX, TOKEN], symbols: [], poolVersions: ['v2', 'v3'], poolFees: ['0', '3000', '0'] }] };
+  const panic = '4e487b71' + (0x11).toString(16).padStart(64, '0'); // Panic(0x11), told as a result that went through
+  for (const response of [{ constant_result: [panic], result: { result: true } }, { constant_result: [''], result: { result: true }, transaction: { ret: [{ contractRet: 'REVERT' }] } }]) {
+    stubFetch({ routerUniversal: () => quote, simulated: () => ({ response }) });
+    const wallet = fakeWallet();
+    await assert.rejects(capabilityWith(wallet).swapV3({ action: 'execute', from_token: 'TRX', to_token: TOKEN, amount: '5000000' }), /would fail as things are .*the swap was not signed/);
+    assert.equal(wallet.signed.length, 0);
+  }
+});
+
+test('a transfer for co-signers is not created while a change of permissions has no known outcome', async () => {
+  stubFetch({
+    accountpermissionupdate: () => ({ txID: TX_ID, raw_data: { contract: [], expiration: Date.now() + 60_000 } }),
+    broadcasttransaction: () => { throw new Error('socket hang up'); },
+    gettransactionbyid: () => ({}),
+    gettransactioninfobyid: () => ({}),
+    '/wallet/createtransaction': () => { throw new Error('nothing is to be built'); },
+  });
+  const cap = capabilityWith();
+  await assert.rejects(cap.setupMultisig({ cosigner_addresses: [B], threshold: 2 }), /The outcome is unknown/);
+  await assert.rejects(cap.createMultisigTx({ to: B, amount_sun: 1 }), new RegExp(`Transaction ${TX_ID}, sent earlier, has no outcome yet`));
 });
