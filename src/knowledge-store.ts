@@ -206,7 +206,8 @@ export class RedactingKnowledgeStore extends KnowledgeStore {
       artifacts: params.artifacts,
       labels: params.labels,
     };
-    const filePath = path.join(sessionDir, 'steps', `${timestamp.replace(/[:.]/g, '-')}-${++this.written}-${params.tool.name}.json`);
+    // (a tool's name is what the caller sent, for one that does not exist: no part of a path)
+    const filePath = path.join(sessionDir, 'steps', `${timestamp.replace(/[:.]/g, '-')}-${++this.written}-${params.tool.name.replace(/[^\w-]/g, '_').slice(0, 80)}.json`);
     await fs.promises.writeFile(filePath, JSON.stringify(record, null, 2), { mode: 0o600 });
     // Recorded steps describe what was done in the wallet; keep them private to the user
     await fs.promises.chmod(filePath, 0o600).catch(() => {});

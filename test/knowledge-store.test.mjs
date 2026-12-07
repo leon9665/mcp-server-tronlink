@@ -291,3 +291,20 @@ test('a call is recorded once, with the answer its caller got — not the one it
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('a tool name is no part of the path a record is written to', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tl-knowledge-'));
+  try {
+    const file = await new RedactingKnowledgeStore(dir).recordStep({
+      sessionId: 's1',
+      context: 'prod',
+      tool: { name: 'tl_x/../../../../escaped', input: {} },
+      timing: { startedAt: '', completedAt: '', durationMs: 0 },
+      outcome: { ok: false },
+    });
+    assert.equal(dirname(file), join(dir, 's1', 'steps'));
+    assert.match(file, /-tl_x_+escaped\.json$/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

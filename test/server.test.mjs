@@ -105,6 +105,14 @@ test('invalid TL_MODE and TL_SLOW_MO stop the server at startup', () => {
   assert.match(startupLog({ TL_SLOW_MO: 'abc' }), /Fatal error: Invalid TL_SLOW_MO: "abc"/);
 });
 
+test('TL_HEADLESS is true or false, in any case; a multisig credential left blank is one not set', () => {
+  assert.match(startupLog({ TL_HEADLESS: '1' }), /Fatal error: Invalid TL_HEADLESS: "1"\. Must be true or false/);
+  assert.doesNotMatch(startupLog({ TL_HEADLESS: ' TRUE ' }), /Fatal error/);
+  const blank = startupLog({ TL_MULTISIG_BASE_URL: 'https://multisig.example', TL_MULTISIG_SECRET_ID: 'TEST', TL_MULTISIG_SECRET_KEY: '  ', TL_MULTISIG_CHANNEL: 'test' });
+  assert.match(blank, /WARNING: the multisig tools are off: TL_MULTISIG_SECRET_KEY is not set/);
+  assert.doesNotMatch(blank, /MultiSig enabled/);
+});
+
 test('an invalid TL_NETWORK stops the server at startup', () => {
   assert.match(
     startupLog({ TL_NETWORK: 'testnet' }),
@@ -388,6 +396,64 @@ test('the server exits when the client closes stdin, even with a connection keep
   }
 });
 
+test('a multisig connection is kept when another address is refused, and one the client gave up on does not stay open', async () => {
+  const wss = new WebSocketServer({ noServer: true });
+  const service = createServer();
+  let hold = false;
+  let release;
+  let held;
+  const subscribed = new Map();
+  service.on('upgrade', (req, socket, head) => {
+    const accept = () => wss.handleUpgrade(req, socket, head, (ws) => {
+      ws.on('message', (data) => subscribed.set(ws, JSON.parse(data).address));
+      ws.on('close', () => subscribed.delete(ws));
+    });
+    if (hold) { release = accept; held(); } else accept();
+  });
+  await new Promise((resolve) => service.listen(0, '127.0.0.1', resolve));
+  const client = new Client({ name: 'test', version: '0' });
+  const until = async (done) => {
+    for (let i = 0; i < 200 && !done(); i++) await new Promise((r) => setTimeout(r, 10));
+    return done();
+  };
+  const A = 'TEHcUS1jdmA9yCtfh1bdrPgSk5ukRddbPr';
+  const B = 'TE1T2K12pGx6fHhQLvuZC5vNYGcEDPfaGg';
+  try {
+    await client.connect(new StdioClientTransport({
+      command: process.execPath,
+      args: [SERVER],
+      env: serverEnv({ TL_MULTISIG_BASE_URL: `http://127.0.0.1:${service.address().port}`, TL_MULTISIG_SECRET_ID: 'TEST', TL_MULTISIG_SECRET_KEY: 'TESTTESTTEST', TL_MULTISIG_CHANNEL: 'test' }),
+      stderr: 'ignore',
+    }));
+    const connect = (address, options) => client.callTool({ name: 'tl_multisig_connect_ws', arguments: { address } }, undefined, options)
+      .then((answer) => JSON.parse(answer.content[0].text));
+    assert.equal((await connect(A)).ok, true);
+    assert.ok(await until(() => [...subscribed.values()].includes(A)));
+    const refused = await connect('not-an-address');
+    assert.equal(refused.ok, false);
+    assert.match(refused.error.message, /left as it was/);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual([...subscribed.values()], [A]);
+    // the client gives up while the service has not answered yet
+    hold = true;
+    const reached = new Promise((resolve) => { held = resolve; });
+    const controller = new AbortController();
+    const gaveUp = connect(B, { signal: controller.signal }).catch((error) => error);
+    await reached;
+    controller.abort();
+    await gaveUp;
+    await client.listTools(); // (the cancellation has reached the server)
+    release();
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual([...subscribed.values()], []);
+  } finally {
+    await client.close();
+    for (const ws of wss.clients) ws.terminate();
+    service.closeAllConnections();
+    service.close();
+  }
+});
+
 test('a multisig transaction is submitted as it was given, memo and all', async () => {
   let received;
   const service = createServer((req, res) => {
@@ -425,4 +491,22 @@ test('a multisig transaction is submitted as it was given, memo and all', async 
   } finally {
     service.close();
   }
+});
+
+test('a network is told from a whole name in the node\'s address, not from letters within another word or a key', () => {
+  assert.match(startupLog({ TL_TRONGRID_URL: 'https://juvenile-node.example.com/v1/k3ynile99' }), /could not detect the network/);
+  assert.match(startupLog({ TL_TRONGRID_URL: 'https://node.example.com/nile/' }), /Network: tron:nile\n/);
+});
+
+test('a tab tool without the tab it is for, and a wait that no timer can hold, are refused before they run', async () => {
+  await withClient({}, async (client) => {
+    for (const tool of ['tl_close_tab', 'tl_switch_to_tab']) {
+      for (const input of [{}, { urlPattern: ' ' }]) {
+        assert.match((await callTool(client, tool, input)).error.message, /needs the tab it is for/);
+      }
+    }
+    for (const timeout of [0, -1, 0.5, 3e9]) {
+      assert.match((await callTool(client, 'tl_evaluate', { script: '1', timeout })).error.message, /timeout must be a whole number of milliseconds/);
+    }
+  });
 });

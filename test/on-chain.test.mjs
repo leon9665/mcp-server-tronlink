@@ -2,7 +2,7 @@ import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { OutcomeUnknownError, TronLinkOnChainCapability, withoutFailurePrefix } from '../dist/capabilities/on-chain.js';
-import { addressToHex } from '../dist/capabilities/tron-crypto.js';
+import { addressToHex, transactionsRoot } from '../dist/capabilities/tron-crypto.js';
 import { runWithRequestSignal } from '../dist/wallet.js';
 
 const A = 'TE1T2K12pGx6fHhQLvuZC5vNYGcEDPfaGg';
@@ -91,6 +91,9 @@ const json = (body) => ({
 const NILE_GENESIS = '0000000000000000d698d4192c56cb6be724a558448e2684802de4d6cd8690dc';
 const MAINNET_GENESIS = '00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc';
 
+/** The account a TronGrid /v1/accounts/<address> request asks about: its answer names it. */
+const accountIn = (url) => new URL(url).pathname.split('/')[3];
+
 /**
  * Replace fetch with handlers keyed by a URL fragment. Unmatched requests fail the test.
  * The node identifies itself as Nile unless a route says otherwise.
@@ -107,7 +110,7 @@ function stubFetch(routes) {
   }
   // Swaps check the TRX balance first; unless a test says otherwise, it is ample (listed last, after getaccountresource)
   // …and the account has the default active permission (2)
-  if (!('/wallet/getaccount' in routes)) routes['/wallet/getaccount'] = () => ({ address: A, balance: 1e15, active_permission: [{ id: 2, operations: '7fff1fc0033ec00f000000000000000000000000000000000000000000000000' }] });
+  if (!('/wallet/getaccount' in routes)) routes['/wallet/getaccount'] = (body) => ({ address: body.address, balance: 1e15, active_permission: [{ id: 2, operations: '7fff1fc0033ec00f000000000000000000000000000000000000000000000000' }] });
   const requests = [];
   globalThis.fetch = async (url, init) => {
     const target = String(url);
@@ -131,8 +134,11 @@ function stubFetch(routes) {
       const pool = body.function_selector === 'factory()' ? addressToHex(TOKEN) : routes.v3Pool ? await routes.v3Pool(body) : undefined;
       return json({ result: { result: true }, constant_result: [(pool ? pool.slice(2) : '').padStart(64, '0')] });
     }
+    // The record of final blocks is the node's own, unless a test answers it: every block is final at once
+    const answered = (path) => Object.keys(routes).some((fragment) => !['simulated', 'v3Pool'].includes(fragment) && path.includes(fragment));
+    const asked = answered(target) ? target : target.replace('/walletsolidity/', '/wallet/');
     for (const [fragment, handler] of Object.entries(routes)) {
-      if (['simulated', 'v3Pool'].includes(fragment) || !target.includes(fragment)) continue;
+      if (['simulated', 'v3Pool'].includes(fragment) || !asked.includes(fragment)) continue;
       const answer = await handler(body, target);
       withRawData(answer);
       withRawData(answer?.transaction);
@@ -254,7 +260,7 @@ test('swap allows a higher slippage only when the ceiling is raised', async () =
 test('reads with an explicit address do not touch the wallet', async () => {
   stubFetch({
     getcanwithdrawunfreezeamount: () => ({}),
-    '/wallet/getaccount': () => ({ address: B, balance: 5 }),
+    '/wallet/getaccount': (body) => ({ address: body.address, balance: 5 }),
     '/wallet/getaccountresource': () => ({}),
     '/v1/accounts/': () => ({ data: [] }),
   });
@@ -503,7 +509,7 @@ test('a contract call is reported as success only once it executed', async () =>
   assert.equal(lookups, 2);
 });
 
-test('a token transfer whose call succeeded without moving the tokens is not reported as sent', async () => {
+test('a token transfer whose receipt records no tokens moving is reported as open: neither sent, nor failed', async () => {
   // USDT answers a successful transfer with "false", so the answer tells nothing: the Transfer event does
   const succeeded = { id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' }, contractResult: ['0'.repeat(64)] };
   for (const log of [
@@ -512,12 +518,10 @@ test('a token transfer whose call succeeded without moving the tokens is not rep
     [transferLog(TOKEN, A, TOKEN)], // moved them elsewhere
     [transferLog(TRX_PLACEHOLDER, A, B)], // another contract's event
   ]) {
+    // (the node's record of the transfer may come a moment later: a failure would be paid again,
+    // a success let a batch go on to its next payment)
     const { error } = await sendTrc20With({ ...succeeded, log });
-    assert.equal(
-      error,
-      `Transaction ${TX_ID} was confirmed, but the token recorded no transfer to ${B}: it may have refused it ` +
-        'without failing the call. Check the balances before sending again.',
-    );
+    assert.match(error, new RegExp(`^The outcome is unknown \\(its receipt records no transfer to ${B}: .*\\): transaction ${TX_ID} is in a block`));
   }
   const { result } = await sendTrc20With({ ...succeeded, log: [transferLog(TRX_PLACEHOLDER, A, B), transferLog(TOKEN, A, B)] });
   assert.equal(result.success, true);
@@ -526,22 +530,28 @@ test('a token transfer whose call succeeded without moving the tokens is not rep
 test('a token that keeps a fee: the result says what the recipient received', async () => {
   const fee = transferLog(TOKEN, A, TOKEN, 5n);
   const { result } = await sendTrc20With({ id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B, 95n), fee] }, 1, '100');
-  assert.equal(result.message, `Sent 100 TRC20(${TOKEN}) to ${B}, from account ${A}; the recipient received 95`);
+  const received = '; its receipt records 95 received so far (check it by txID with chain_get_tx)';
+  const notFinal = '. Its block is not final yet (about a minute): should its outcome change, a later transaction tells it, and so does chain_get_tx';
+  assert.equal(result.message, `Sent 100 TRC20(${TOKEN}) to ${B}, from account ${A}${received}${notFinal}`);
   // …also when the fee is taken from the recipient after the whole amount arrived
   const after = await sendTrc20With({ id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B, 100n), transferLog(TOKEN, B, TOKEN, 5n)] }, 1, '100');
-  assert.equal(after.result.message, `Sent 100 TRC20(${TOKEN}) to ${B}, from account ${A}; the recipient received 95`);
+  assert.equal(after.result.message, `Sent 100 TRC20(${TOKEN}) to ${B}, from account ${A}${received}${notFinal}`);
   const whole = await sendTrc20With({ id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B, 100n)] }, 1, '100');
-  assert.equal(whole.result.message, `Sent 100 TRC20(${TOKEN}) to ${B}, from account ${A}`);
+  assert.equal(whole.result.message, `Sent 100 TRC20(${TOKEN}) to ${B}, from account ${A}${notFinal}`);
 });
 
 test('a token transfer whose result comes late is judged by its Transfer event too', async () => {
   for (const [log, expected] of [
-    [[], new RegExp(`^Error: Transaction ${TX_ID}, sent earlier without a known outcome, is now on-chain in block 7, but the token recorded no transfer to ${B}`)],
+    [[], new RegExp(`^Error: Transaction ${TX_ID}, sent earlier without a known outcome, is now on-chain in block 7, but its receipt records no transfer to ${B}: the token did not move it`)],
     [[transferLog(TOKEN, A, B)], /already happened — do not send it again/],
     // a token that kept a fee: what arrived is said, as when the result comes at once
     [[transferLog(TOKEN, A, B, 95n)], /on-chain in block 7 \(the recipient received 95\)\. This transaction was not started/],
   ]) {
     let landed = false;
+    let finalAt = Infinity;
+    let finalAsked = 0;
+    const final = () => finalAsked >= finalAt;
+    const giveUp = new AbortController();
     stubFetch({
       '/wallet/triggersmartcontract': () => ({
         result: { result: true },
@@ -549,14 +559,24 @@ test('a token transfer whose result comes late is judged by its Transfer event t
       }),
       '/wallet/broadcasttransaction': () => { throw new Error('socket hang up'); },
       '/wallet/gettransactionbyid': () => ({}),
-      '/wallet/gettransactioninfobyid': () => (landed ? { id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' }, log } : {}),
+      // (the record of a node that has not completed it yet: no events)
+      '/wallet/gettransactioninfobyid': () => {
+        if (landed) giveUp.abort();
+        return landed ? { id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' }, log: final() ? log : [] } : {};
+      },
+      '/walletsolidity/gettransactioninfobyid': () => (++finalAsked >= finalAt ? { id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' }, log } : {}),
       '/wallet/getblock': () => ({ block_header: { raw_data: { timestamp: 500 } } }),
     });
     const cap = capabilityWith();
     const send = () => cap.send({ to: B, amount: '1', token_type: 'TRC20', contract_address: TOKEN });
     await assert.rejects(send(), /The outcome is unknown/);
     landed = true;
+    // In a block not final yet: waited for, whatever the live record tells — refused if the client gives up meanwhile
+    await assert.rejects(runWithRequestSignal(giveUp.signal, send), new RegExp(`^Error: Transaction ${TX_ID}, sent earlier without a known outcome, is in block 7, which is not final yet`));
+    // …and told once final
+    finalAt = finalAsked + 2;
     await assert.rejects(send(), expected);
+    assert.equal(finalAsked, finalAt);
   }
 });
 
@@ -570,7 +590,8 @@ test('a reverted contract call is reported as a failure with its reason and fee'
   assert.equal(
     error,
     `Transaction ${TX_ID} was included in block 7 but its contract call failed (REVERT: transfer amount exceeds balance); ` +
-      'the call was reverted and only the fee (1.5 TRX) was charged.',
+      'the call was reverted and only the fee (1.5 TRX) was charged. That block is not final yet, so this may still change: do not send it again yet. ' +
+      'The next transaction checks it first, once it is final (about a minute after it landed), and tells its outcome if it changed; chain_get_tx tells it too.',
   );
 });
 
@@ -625,21 +646,27 @@ test('a genesis block the node did not answer properly is a failed lookup, not a
   assert.equal(wallet.signed.length, 0);
 });
 
-test('the node network is checked once, and again after a failed lookup', async () => {
+test('the node network is checked for each transaction: an address made to serve another chain meanwhile is refused', async () => {
   let lookups = 0;
+  let genesis = NILE_GENESIS;
   stubFetch({
     getblockbynum: () => {
       if (++lookups === 1) throw new Error('node unreachable');
-      return { blockID: NILE_GENESIS };
+      return { blockID: genesis };
     },
     '/wallet/createtransaction': () => ({ txID: TX_ID, raw_data: { contract: [] } }),
     '/wallet/broadcasttransaction': () => ({ result: true, txid: TX_ID }),
   });
-  const capability = capabilityWith();
+  const wallet = fakeWallet();
+  const capability = capabilityWith(wallet);
   await assert.rejects(capability.send({ to: B, amount: '1' }), /node unreachable/);
   await capability.send({ to: B, amount: '1' });
   await capability.send({ to: B, amount: '1' });
-  assert.equal(lookups, 2);
+  assert.equal(lookups, 3);
+  genesis = MAINNET_GENESIS;
+  await assert.rejects(capability.send({ to: B, amount: '1' }), /serves mainnet, but this server is configured for nile/);
+  await assert.rejects(capability.createMultisigTx({ to: B, amount_sun: 1 }), /serves mainnet, but this server is configured for nile/);
+  assert.equal(wallet.signed.length, 2);
 });
 
 test('swaps are refused on shasta, where SunSwap is not deployed', async () => {
@@ -883,16 +910,20 @@ test('a swap whose broadcast outcome is unknown does not claim it was not execut
 
   const error = await sellToken(capabilityWith()).catch((err) => err);
   assert.match(error.message, /The outcome is unknown/);
-  assert.match(error.message, new RegExp(`the token approval for this swap \\(tx ${approvalId}\\) was confirmed in TronLink and is on-chain: its fee was paid, and it remains in effect \\(a later swap of that amount needs no new one\\)\\.$`));
-  assert.doesNotMatch(error.message, /did not happen/);
+  assert.match(error.message, new RegExp(`the token approval for this swap \\(tx ${approvalId}\\) was confirmed in TronLink and is on-chain: its fee was paid, and the swap uses it up if it did happen — read the allowance before counting on it\\.$`));
+  // (the swap may have spent the allowance: it is not said to remain)
+  assert.doesNotMatch(error.message, /did not happen|remains in effect/);
   // still an unknown outcome, which the server does not report as "Failed to …"
   assert.ok(error instanceof OutcomeUnknownError);
 });
 
 test('an approval that fails or has an unknown outcome says it was the approval, and that the swap was not sent', async () => {
-  for (const [approvalBroadcast, expected, unknown] of [
+  for (const [approvalBroadcast, expected, unknown, receipt = {}] of [
     [() => { throw new Error('socket hang up'); }, /^Token approval: The outcome is unknown .* — the swap was not sent\.$/, true],
     [() => ({ result: false, code: 'SIGERROR', message: '' }), /^Token approval: .*was not broadcast\) — the swap was not sent\.$/, false],
+    // failed in a block not final yet: said so, with what it would mean should it go through after all
+    [() => ({ result: true, txid: TX_ID }), /^Token approval: .*contract call failed \(OUT_OF_ENERGY\).*That block is not final yet: should the approval go through after all, it allows this swap's amount only.* — the swap was not sent\.$/, false,
+      { id: TX_ID, blockNumber: 7, receipt: { result: 'OUT_OF_ENERGY' } }],
   ]) {
     const wallet = fakeWallet();
     stubFetch({
@@ -905,7 +936,7 @@ test('an approval that fails or has an unknown outcome says it was the approval,
       triggersmartcontract: () => ({ transaction: { txID: TX_ID, raw_data: { contract: [] } } }),
       broadcasttransaction: approvalBroadcast,
       gettransactionbyid: () => ({}),
-      gettransactioninfobyid: () => ({}),
+      gettransactioninfobyid: () => receipt,
     });
     const error = await sellToken(capabilityWith(wallet)).catch((err) => err);
     assert.match(error.message, expected);
@@ -1061,7 +1092,7 @@ test('token metadata is read one token at a time, and decimals that cannot be re
   let inFlight = 0;
   let peak = 0;
   stubFetch({
-    '/v1/accounts/': () => ({ data: [{ trc20: [{ [TOKEN]: '1000' }, { [USDT]: '3359598' }] }] }),
+    '/v1/accounts/': (_, url) => ({ data: [{ address: accountIn(url), trc20: [{ [TOKEN]: '1000' }, { [USDT]: '3359598' }] }] }),
     triggerconstantcontract: async (body) => {
       inFlight++;
       peak = Math.max(peak, inFlight);
@@ -1151,7 +1182,7 @@ test('a reverted allowance() or decimals() is not read as a value', async () => 
       data: [{ amountOut: '1', amountOutRaw: '1000', tokens: [TOKEN, TRX_PLACEHOLDER], symbols: ['JST', 'TRX'], poolVersions: ['v2'] }],
     }),
     triggerconstantcontract: () => REVERT,
-    '/v1/accounts/': () => ({ data: [{ trc20: [{ [TOKEN]: '1000' }] }] }),
+    '/v1/accounts/': (_, url) => ({ data: [{ address: accountIn(url), trc20: [{ [TOKEN]: '1000' }] }] }),
   });
 
   await assert.rejects(
@@ -1184,6 +1215,12 @@ test('the least a swap accepts is never below the tolerance asked for: 0.015 % o
   quoted = '1000000000000';
   await cap.swap({ action: 'execute', from_token: 'TRX', to_token: TOKEN, amount: '5000000', slippage: 0.0150006 });
   assert.equal(word(calls.pop().parameter, 0), 999_850_000_000n);
+  // …nor one just under a step, taken for the step above it: 0.0149999999999 % of 100,000,000 takes off 14,999
+  quoted = '100000000';
+  await cap.swap({ action: 'execute', from_token: 'TRX', to_token: TOKEN, amount: '5000000', slippage: 0.0149999999999 });
+  assert.equal(word(calls.pop().parameter, 0), 99_985_001n);
+  await cap.swap({ action: 'execute', from_token: 'TRX', to_token: TOKEN, amount: '5000000', slippage: 1 });
+  assert.equal(word(calls.pop().parameter, 0), 99_000_000n);
   quoted = '1000000';
   v3 = true;
   await cap.swapV3({ action: 'execute', from_token: 'TRX', to_token: TOKEN, amount: '5000000', slippage: 0.015 });
@@ -1389,7 +1426,7 @@ test('an earlier transaction found on-chain no longer holds up swaps', async () 
       return { result: true, txid: TX_ID };
     },
     gettransactionbyid: () => ({}),
-    gettransactioninfobyid: () => (landed ? { id: TX_ID, blockNumber: 7 } : {}),
+    gettransactioninfobyid: () => (landed ? { id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' } } : {}),
     '/wallet/getblock': () => ({ block_header: { raw_data: { timestamp: 500 } } }),
   });
   const cap = capabilityWith(wallet);
@@ -1676,7 +1713,7 @@ test('an unsettled transaction past its expiration that the other lookup still f
   await assert.rejects(cap.send({ to: B, amount: '1' }), /The outcome is unknown/);
   broadcastFails = false;
   // on-chain by the other lookup: told so once (a node that keeps no receipts would hold up every later transaction for good)
-  await assert.rejects(cap.send({ to: B, amount: '1' }), new RegExp(`Transaction ${TX_ID}, sent earlier without a known outcome, is on-chain, but this node gives no receipt for it`));
+  await assert.rejects(cap.send({ to: B, amount: '1' }), new RegExp(`Transaction ${TX_ID}, sent earlier without a known outcome, is on-chain in a final block\\. .*it already happened — do not send it again`));
   assert.equal(wallet.signed.length, 1);
   await cap.send({ to: B, amount: '1' });
   assert.equal(wallet.signed.length, 2);
@@ -2057,12 +2094,20 @@ test('chain_get_tx tells what the recipient of a TRC20 transfer received, not on
   log = [transferLog(TOKEN, A, B, 95n), transferLog(TOKEN, A, TOKEN, 5n)];
   const fee = await cap.getTransaction(TX_ID);
   assert.equal(fee.token_transfer.received, '95');
-  assert.match(fee.note, /received 95 of the 100 sent/);
+  // (a final receipt: no record that may be completed later)
+  assert.equal(fee.note, 'Its final receipt records 95 of the 100 sent reaching the recipient: the token kept the rest.');
+
+  // a token that adds to what is sent kept nothing
+  log = [transferLog(TOKEN, A, B, 100n), transferLog(TOKEN, TOKEN, B, 5n)];
+  const bonus = await cap.getTransaction(TX_ID);
+  assert.equal(bonus.token_transfer.received, '105');
+  assert.match(bonus.note, /received 105, more than the 100 sent/);
+  assert.doesNotMatch(bonus.note, /keeps the rest/);
 
   log = [];
   const refused = await cap.getTransaction(TX_ID);
   assert.equal(refused.token_transfer.received, '0');
-  assert.match(refused.note, /recorded no transfer to .*nothing was received/);
+  assert.match(refused.note, /its final receipt records no transfer to .*: the token did not move it\.$/);
 
   // Not executed yet: what was sent, but no amount received
   info = () => ({});
@@ -2084,8 +2129,8 @@ test('chain_get_tx tells what a transferFrom() moved: from the account whose tok
   stubFetch({
     gettransactionbyid: () => ({ txID: TX_ID, raw_data: { contract: [call] }, ret: [{ contractRet: 'SUCCESS' }] }),
     gettransactioninfobyid: () => ({ id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, NILE_WTRX, 100n)] }),
-    // not a TRC721 contract: supportsInterface fails
-    triggerconstantcontract: () => ({ result: { result: true }, transaction: { ret: [{ ret: 'FAILED' }] } }),
+    // not a TRC721 contract: supportsInterface reverts
+    triggerconstantcontract: () => ({ result: { result: true, message: Buffer.from('REVERT opcode executed').toString('hex') }, transaction: { ret: [{ ret: 'FAILED' }] } }),
   });
   const tx = await capabilityWith().getTransaction(TX_ID);
   assert.deepEqual(tx.token_transfer, { token: TOKEN, from: A, to: NILE_WTRX, amount: '100', received: '100' });
@@ -2128,7 +2173,7 @@ test('chain_get_tx tells which TRC721 item a transferFrom() moved, not an amount
   log = [];
   tx = await capabilityWith().getTransaction(TX_ID);
   assert.equal(tx.token_transfer.transferred, 'false');
-  assert.match(tx.note, /no transfer of item 240317 .*nothing was received/);
+  assert.match(tx.note, /its final receipt records no transfer of item 240317 to .*: the token did not move it\.$/);
   // not executed yet
   info = () => ({});
   tx = await capabilityWith().getTransaction(TX_ID);
@@ -2256,7 +2301,8 @@ test('chain_get_tx says when it could not check whether a token is an NFT, and c
   up = true;
   tx = await cap.getTransaction(TX_ID);
   assert.deepEqual(tx.token_transfer, { token: TOKEN, from: A, to: B, token_id: '240317' });
-  assert.equal(tx.note, undefined);
+  // (what is left is that its final receipt cannot be read yet: no word of the NFT check)
+  assert.doesNotMatch(tx.note ?? '', /Could not check whether/);
 });
 
 test('a multisig transaction is told as created only when the node returned the one asked for', async () => {
@@ -2756,7 +2802,7 @@ for (const [name, run] of [
       broadcasttransaction: () => { throw new Error('socket hang up'); },
       gettransactionbyid: () => ({}),
       gettransactioninfobyid: () => ({}),
-      getblock: () => ({ block_header: { raw_data: { timestamp: 0 } } }),
+      getblock: () => ({ block_header: { raw_data: { timestamp: 1 } } }),
     });
     const wallet = fakeWallet();
     const cap = capabilityWith(wallet);
@@ -2830,7 +2876,9 @@ test('a transfer the node took is waited for until a block holds it, before the 
   await cap.send({ to: B, amount: '60' });
   // at once: the node's balance still counts the 60 TRX on their way out
   await assert.rejects(cap.send({ to: TOKEN, amount: '60' }), /Insufficient balance: have 40000000, need 60000000/);
-  assert.deepEqual(asked, [false, true]);
+  // (asked of the record of final blocks too, which tells nothing yet)
+  assert.equal(asked[0], false);
+  assert.equal(asked.at(-1), true);
   assert.equal(wallet.signed.length, 1);
   // a node that keeps no receipts: the transaction itself, found in a block, is enough
   inBlock = false;
@@ -2880,7 +2928,7 @@ test('an answer without the list asked for is a failed query, a rate limit is wa
     if (String(url).includes('/v1/accounts/') && turnedDown++ < 2) {
       return { ok: false, status: 429, statusText: 'Too Many Requests', text: async () => 'the query server is suspended for 0 s.' };
     }
-    const text = String(url).includes('/v1/accounts/') ? '{"data":[],"success":true}' : '{"address":"x","assetV2":[{"key":"1002000","value":9007199254740993}]}';
+    const text = String(url).includes('/v1/accounts/') ? '{"data":[],"success":true}' : '{"assetV2":[{"key":"1002000","value":9007199254740993}]}';
     return { ok: true, status: 200, json: async () => JSON.parse(text), text: async () => text };
   };
   const tokens = await capabilityWith().getTokens(A);
@@ -2895,20 +2943,22 @@ test('a multisig setup is not put to the wallet by an account without the 100 TR
   assert.equal(wallet.signed.length, 0);
 });
 
-test('a transfer the node took long ago and no block ever held is not waited for: it has expired', async () => {
-  let lookups = 0;
+test('a transfer the node took long ago and no block ever held is not waited for: it has expired, which its reply did not tell', async () => {
   stubFetch({
     '/wallet/createtransaction': () => unsigned(), // (expired long ago, by the chain's time)
     ...accepted,
-    gettransactioninfobyid: () => { lookups++; return {}; },
+    gettransactioninfobyid: () => ({}),
     gettransactionbyid: () => ({}),
   });
-  const cap = capabilityWith();
-  await cap.send({ to: B, amount: '1' });
+  const wallet = fakeWallet();
+  const cap = capabilityWith(wallet);
+  assert.match((await cap.send({ to: B, amount: '1' })).message, /^Sent 1 TRX/);
   const started = Date.now();
+  // told as sent, it did not happen: told so once, then the next goes ahead
+  await assert.rejects(cap.send({ to: B, amount: '1' }), new RegExp(`What its reply told has changed: transaction ${TX_ID}, sent earlier, expired without being in a final block, so it did not happen`));
   await cap.send({ to: B, amount: '1' });
-  assert.equal(lookups, 1);
   assert.equal(Date.now() - started < 1000, true);
+  assert.equal(wallet.signed.length, 2);
 });
 
 test('calls made side by side after the account was switched are all refused once; a connect call that told the new account settles it', async () => {
@@ -2953,7 +3003,7 @@ test('an earlier transaction found on-chain without a receipt: the refusal a can
   const cap = capabilityWith(wallet);
   await assert.rejects(cap.send({ to: B, amount: '1' }), /The outcome is unknown/);
   broadcastFails = false;
-  const onChain = /is on-chain, but this node gives no receipt for it/;
+  const onChain = /is on-chain in a final block\. This transaction was not started: if it repeats that one, it already happened/;
   const controller = new AbortController();
   await assert.rejects(runWithRequestSignal(controller.signal, () => cap.send({ to: B, amount: '1' })), onChain);
   controller.abort(); // that refusal never reached the client
@@ -2971,9 +3021,9 @@ test('a read does not settle a switch of account: the transfer after it is still
   let selected = A;
   const wallet = fakeWallet({ getAddress: async () => selected });
   const cap = capabilityWith(wallet);
-  await cap.getAccount();
+  await cap.getAddress();
   selected = B;
-  assert.equal((await cap.getAccount()).address, B); // as a flow does, before it sends
+  assert.equal((await cap.getAddress()).address, B); // as a flow does, before it sends
   await assert.rejects(cap.send({ to: TOKEN, amount: '1' }), new RegExp(`changed from ${A} to ${B}`));
   assert.equal(wallet.signed.length, 0);
   await cap.send({ to: TOKEN, amount: '1' });
@@ -2984,7 +3034,7 @@ test('a rate limit is waited out for as long as the node says, also when it answ
     { ok: false, status: 429, statusText: 'Too Many Requests', headers: new Headers({ 'retry-after': '1' }), text: async () => '' },
     { ok: false, status: 403, statusText: 'Forbidden', headers: new Headers(), text: async () => '{"Error":"exceeds the frequency limit, and the query server is suspended for 0s"}' },
   ];
-  const balance = '{"address":"x","balance":9007199254740993}';
+  const balance = '{"balance":9007199254740993}';
   globalThis.fetch = async () => answers.shift() ?? { ok: true, status: 200, json: async () => JSON.parse(balance), text: async () => balance };
   const started = Date.now();
   const account = await capabilityWith().getAccount(A);
@@ -3003,7 +3053,7 @@ test('amounts above 2^53 keep their digits in what is staked and in the history'
   const text = (body) => ({ ok: true, status: 200, json: async () => JSON.parse(body), text: async () => body });
   globalThis.fetch = async (url) => (String(url).includes('/v1/accounts/')
     ? text(`{"success":true,"data":[{"txID":"ab","amount":${big}}]}`)
-    : text(`{"address":"x","frozenV2":[{"amount":${big}},{"type":"ENERGY","amount":1000000}],"delegated_frozenV2_balance_for_bandwidth":2}`));
+    : text(`{"frozenV2":[{"amount":${big}},{"type":"ENERGY","amount":1000000}],"delegated_frozenV2_balance_for_bandwidth":2}`));
   const staking = await capabilityWith().getStakingInfo(A);
   assert.equal(String(staking.frozen_bandwidth_sun), big);
   assert.equal(staking.frozen_bandwidth_trx, '9007199254.740993');
@@ -3079,8 +3129,8 @@ test('a switch of account told to a client that cancelled is told again to the n
   selected = B;
   const changed = new RegExp(`changed from ${A} to ${B}`);
   const controller = new AbortController();
-  await assert.rejects(runWithRequestSignal(controller.signal, () => cap.send({ to: TOKEN, amount: '1' })), changed);
-  controller.abort(); // that refusal never reached the client
+  // that refusal never reaches the client: it cancels before the answer
+  await assert.rejects(runWithRequestSignal(controller.signal, () => cap.send({ to: TOKEN, amount: '1' }).finally(() => controller.abort())), changed);
   await assert.rejects(cap.send({ to: TOKEN, amount: '1' }), changed);
   assert.equal(wallet.signed.length, 0);
   await cap.send({ to: TOKEN, amount: '1' });
@@ -3139,3 +3189,1198 @@ test('a transfer for co-signers is not created while a change of permissions has
   await assert.rejects(cap.setupMultisig({ cosigner_addresses: [B], threshold: 2 }), /The outcome is unknown/);
   await assert.rejects(cap.createMultisigTx({ to: B, amount_sun: 1 }), new RegExp(`Transaction ${TX_ID}, sent earlier, has no outcome yet`));
 });
+
+test('a retry sent before the request told "it already happened" has its answer is told so too: its client has read nothing yet', async () => {
+  let broadcastFails = true;
+  let landed = false;
+  const wallet = fakeWallet();
+  stubFetch({
+    '/wallet/createtransaction': () => ({ txID: TX_ID, raw_data: { contract: [], expiration: 1000 } }),
+    broadcasttransaction: () => { if (broadcastFails) throw new Error('socket hang up'); return { result: true, txid: TX_ID }; },
+    gettransactionbyid: () => ({}),
+    gettransactioninfobyid: () => (landed ? { id: TX_ID, blockNumber: 7 } : {}),
+  });
+  const cap = capabilityWith(wallet);
+  await assert.rejects(cap.send({ to: B, amount: '1' }), /The outcome is unknown/);
+  broadcastFails = false;
+  landed = true;
+  // a batch: its transfer is refused, and it goes on with another step before it answers
+  let answer;
+  const held = new Promise((resolve) => { answer = resolve; });
+  const batch = runWithRequestSignal(undefined, async () => {
+    const refusal = await cap.send({ to: B, amount: '1' }).catch((error) => error);
+    await held;
+    return refusal;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await assert.rejects(cap.send({ to: B, amount: '1' }), /already happened — do not send it again/);
+  assert.equal(wallet.signed.length, 1);
+  answer();
+  assert.match((await batch).message, /already happened — do not send it again/);
+  // a call made after that was read goes ahead
+  await cap.send({ to: B, amount: '1' });
+  assert.equal(wallet.signed.length, 2);
+});
+
+test('a switch of account found by a call that waited, told to a client that cancelled, is told again to the next call', async () => {
+  stubFetch({ '/wallet/createtransaction': () => unsigned(), ...accepted });
+  let selected = A;
+  let confirm;
+  let signed = 0;
+  const cap = capabilityWith(fakeWallet({
+    getAddress: async () => selected,
+    // (the first is confirmed after a while; any other at once)
+    signTransaction: (tx) => { signed++; return confirm ? { ...tx, signature: ['sig'] } : new Promise((resolve) => { confirm = () => resolve({ ...tx, signature: ['sig'] }); }); },
+  }));
+  const first = cap.send({ to: B, amount: '1' });
+  const controller = new AbortController();
+  // that refusal never reaches the client: it cancels before the answer
+  const second = runWithRequestSignal(controller.signal, () => cap.send({ to: TOKEN, amount: '2' }).finally(() => controller.abort()));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  selected = B;
+  confirm();
+  await first;
+  await assert.rejects(second, /while this call waited for an earlier transaction/);
+  await assert.rejects(cap.send({ to: TOKEN, amount: '2' }), new RegExp(`changed from ${A} to ${B}`));
+  assert.equal(signed, 1);
+  await cap.send({ to: TOKEN, amount: '2' });
+  assert.equal(signed, 2);
+});
+
+test('a failed allowance() or decimals(), however the node tells it, is not read as a value', async () => {
+  for (const failure of [
+    { result: { result: true }, constant_result: ['f'.repeat(64)], transaction: { ret: [{ contractRet: 'REVERT' }] } },
+    { result: { result: true }, constant_result: ['12345678' + 'f'.repeat(64)] }, // a custom error's data
+  ]) {
+    const wallet = fakeWallet();
+    stubFetch({
+      routerUniversal: () => ({
+        code: 0,
+        message: 'ok',
+        data: [{ amountOut: '1', amountOutRaw: '1000', tokens: [TOKEN, TRX_PLACEHOLDER], symbols: ['JST', 'TRX'], poolVersions: ['v2'] }],
+      }),
+      triggerconstantcontract: () => failure,
+      '/v1/accounts/': (_, url) => ({ data: [{ address: accountIn(url), trc20: [{ [TOKEN]: '1000' }] }] }),
+    });
+    await assert.rejects(
+      capabilityWith(wallet).swap({ action: 'execute', from_token: TOKEN, to_token: 'TRX', amount: '1000' }),
+      /Could not read the allowance/,
+    );
+    assert.equal(wallet.signed.length, 0, 'the approval must not be skipped and the swap signed');
+    assert.equal((await capabilityWith(wallet).getTokens(B)).trc20[0].decimals, null);
+  }
+});
+
+test('a multisig transfer is not created while a setup of permissions is still to be confirmed in TronLink', async () => {
+  let confirm;
+  let created = 0;
+  stubFetch({ '/wallet/createtransaction': () => { created++; return rawTransfer(A, B, 1, 2, Date.now() + 60_000); }, accountpermissionupdate: unsigned, ...accepted });
+  const cap = capabilityWith(fakeWallet({
+    signTransaction: (tx) => new Promise((resolve) => { confirm = () => resolve({ ...tx, signature: ['sig'] }); }),
+  }));
+  const setup = cap.setupMultisig({ cosigner_addresses: [B], threshold: 2 });
+  const draft = cap.createMultisigTx({ to: B, amount_sun: 1 }).catch((error) => error);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(created, 0, 'no transfer is created under the permissions being replaced');
+  confirm();
+  await setup;
+  await draft;
+  assert.equal(created <= 1, true);
+});
+
+test('a check for an NFT that ran out of time is no answer: asked again, not kept as "not an NFT"', async () => {
+  const word = (hex) => hex.padStart(64, '0');
+  const call = {
+    type: 'TriggerSmartContract',
+    parameter: { value: {
+      owner_address: addressToHex(A),
+      contract_address: addressToHex(TOKEN),
+      data: '23b872dd' + word(addressToHex(A).slice(2)) + word(addressToHex(B).slice(2)) + word((240317n).toString(16)),
+    } },
+  };
+  let up = false;
+  stubFetch({
+    gettransactionbyid: () => ({ txID: TX_ID, raw_data: { contract: [call] }, ret: [{ contractRet: 'SUCCESS' }] }),
+    gettransactioninfobyid: () => ({}),
+    triggerconstantcontract: () => (up
+      ? { result: { result: true }, constant_result: [word('1')] }
+      : { result: { result: true, message: 'CPU timeout for' }, transaction: { ret: [{ contractRet: 'OUT_OF_TIME' }] } }),
+  });
+  const cap = capabilityWith();
+  let tx = await cap.getTransaction(TX_ID);
+  assert.match(tx.note, /Could not check whether .* is an NFT/);
+  up = true;
+  tx = await cap.getTransaction(TX_ID);
+  assert.deepEqual(tx.token_transfer, { token: TOKEN, from: A, to: B, token_id: '240317' });
+});
+
+test('a transfer whose call failed is not told as "the call succeeded", where only the transaction says it failed', async () => {
+  const transferCall = 'a9059cbb' + addressToHex(B).slice(2).padStart(64, '0') + (100).toString(16).padStart(64, '0');
+  const call = { type: 'TriggerSmartContract', parameter: { value: { owner_address: addressToHex(A), contract_address: addressToHex(TOKEN), data: transferCall } } };
+  stubFetch({
+    gettransactionbyid: () => ({ txID: TX_ID, raw_data: { contract: [call] }, ret: [{ contractRet: 'REVERT' }] }),
+    gettransactioninfobyid: () => ({ id: TX_ID, blockNumber: 7 }),
+    triggerconstantcontract: () => ({ constant_result: ['0'.repeat(64)] }),
+  });
+  const tx = await capabilityWith().getTransaction(TX_ID);
+  assert.equal(tx.result, 'REVERT');
+  assert.equal(tx.note, undefined);
+});
+
+test('a delegation above 2^53 SUN keeps its digits, and a cancelled query of delegations or tokens asks the node no more', async () => {
+  const text = (body) => ({ ok: true, status: 200, json: async () => JSON.parse(body), text: async () => body });
+  globalThis.fetch = async (url) => text(String(url).includes('accountindexv2') ? JSON.stringify({ toAccounts: [B] })
+    : '{"delegatedResource":[{"frozen_balance_for_energy":9007199254740993}]}');
+  const result = await capabilityWith().resource({ action: 'query', resource: 'ENERGY' });
+  assert.equal(String(result.delegations[0].frozen_balance_for_energy), '9007199254740993');
+
+  for (const query of [(cap) => cap.resource({ action: 'query' }), (cap) => cap.getTokens(A)]) {
+    const controller = new AbortController();
+    let lookups = 0;
+    const each = () => { lookups++; controller.abort(); return { delegatedResource: [], constant_result: ['0'.repeat(63) + '6'] }; };
+    stubFetch({
+      getdelegatedresourceaccountindexv2: () => ({ toAccounts: [B, TOKEN, TRX_PLACEHOLDER] }),
+      getdelegatedresourcev2: each,
+      triggerconstantcontract: each,
+      '/v1/accounts/': (_, url) => ({ data: [{ address: accountIn(url), trc20: [{ [B]: '1' }, { [TOKEN]: '1' }, { [TRX_PLACEHOLDER]: '1' }] }] }),
+    });
+    await assert.rejects(runWithRequestSignal(controller.signal, () => query(capabilityWith())), /Cancelled by the client/);
+    assert.equal(lookups <= 3, true, `${lookups} lookups after the cancel`);
+  }
+});
+
+test('a call sent before the request told of a switch of account has its answer is told of it too', async () => {
+  stubFetch({ '/wallet/createtransaction': () => unsigned(), ...accepted });
+  let selected = A;
+  const wallet = fakeWallet({ getAddress: async () => selected });
+  const cap = capabilityWith(wallet);
+  await cap.getAddress();
+  selected = B;
+  const changed = new RegExp(`changed from ${A} to ${B}`);
+  // a batch: its transfer is refused, and it goes on with another step before it answers
+  let answer;
+  const held = new Promise((resolve) => { answer = resolve; });
+  const batch = runWithRequestSignal(undefined, async () => {
+    const refusal = await cap.send({ to: TOKEN, amount: '1' }).catch((error) => error);
+    await held;
+    return refusal;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await assert.rejects(cap.send({ to: TOKEN, amount: '1' }), changed);
+  assert.equal(wallet.signed.length, 0);
+  answer();
+  assert.match((await batch).message, changed);
+  await cap.send({ to: TOKEN, amount: '1' });
+  assert.equal(wallet.signed.length, 1);
+});
+
+test('a retry whose request was made before "it already happened" was read is told so however late it gets to pay: held up at the wallet, or behind its batch\'s other steps', async () => {
+  for (const heldUp of ['at the wallet', 'behind another step']) {
+    let broadcastFails = true;
+    let holdAddress;
+    const wallet = fakeWallet({ getAddress: async () => { await holdAddress; return A; } });
+    stubFetch({
+      '/wallet/createtransaction': () => ({ txID: TX_ID, raw_data: { contract: [], expiration: 1000 } }),
+      broadcasttransaction: () => { if (broadcastFails) throw new Error('socket hang up'); return { result: true, txid: TX_ID }; },
+      gettransactionbyid: () => ({}),
+      gettransactioninfobyid: () => (broadcastFails ? {} : { id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' } }),
+    });
+    const cap = capabilityWith(wallet);
+    await assert.rejects(cap.send({ to: B, amount: '1' }), /The outcome is unknown/);
+    broadcastFails = false;
+    // the request that is told: a batch that goes on with another step before it answers
+    let answer;
+    const held = new Promise((resolve) => { answer = resolve; });
+    const told = runWithRequestSignal(undefined, async () => {
+      const refusal = await cap.send({ to: B, amount: '1' }).catch((error) => error);
+      await held;
+      return refusal;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // the retry, made meanwhile, gets to its transfer only after that answer was given
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    if (heldUp === 'at the wallet') holdAddress = gate;
+    const retry = runWithRequestSignal(undefined, async () => {
+      if (heldUp === 'behind another step') await gate;
+      return cap.send({ to: B, amount: '1' });
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    answer();
+    assert.match((await told).message, /already happened — do not send it again/, heldUp);
+    release();
+    holdAddress = undefined;
+    await assert.rejects(retry, /already happened — do not send it again/, heldUp);
+    assert.equal(wallet.signed.length, 1, heldUp);
+    // a request made after that was read goes ahead
+    await runWithRequestSignal(undefined, () => cap.send({ to: B, amount: '1' }));
+    assert.equal(wallet.signed.length, 2, heldUp);
+  }
+});
+
+test('a transfer whose request was made before a switch of account was read is told of it however late it gets to pay; so is one sent with, or before the answer of, a connect call', async () => {
+  stubFetch({ '/wallet/createtransaction': () => unsigned(), ...accepted });
+  let selected = A;
+  const wallet = fakeWallet({ getAddress: async () => selected });
+  const cap = capabilityWith(wallet);
+  await cap.getAddress();
+  selected = B;
+  const changed = new RegExp(`changed from ${A} to ${B}`);
+  let answer;
+  const held = new Promise((resolve) => { answer = resolve; });
+  const told = runWithRequestSignal(undefined, async () => {
+    const refusal = await cap.send({ to: TOKEN, amount: '1' }).catch((error) => error);
+    await held;
+    return refusal;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  // a batch made meanwhile: it reads something first, and gets to its transfer after that answer was given
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const batch = runWithRequestSignal(undefined, async () => { await gate; return cap.send({ to: TOKEN, amount: '1' }); });
+  answer();
+  assert.match((await told).message, changed);
+  release();
+  await assert.rejects(batch, changed);
+  assert.equal(wallet.signed.length, 0);
+  await runWithRequestSignal(undefined, () => cap.send({ to: TOKEN, amount: '1' }));
+  assert.equal(wallet.signed.length, 1);
+
+  // tl_wallet_connect tells another account, in a batch: its own later transfer was sent before that was read
+  selected = A;
+  await assert.rejects(runWithRequestSignal(undefined, async () => { cap.accountTold(A); return cap.send({ to: TOKEN, amount: '1' }); }), new RegExp(`changed from ${B} to ${A}`));
+  await runWithRequestSignal(undefined, () => cap.send({ to: TOKEN, amount: '1' }));
+  assert.equal(wallet.signed.length, 2);
+  // …and a client that cancelled before the answer never read it: the next transfer is told
+  selected = B;
+  const controller = new AbortController();
+  await runWithRequestSignal(controller.signal, async () => { cap.accountTold(B); controller.abort(); });
+  await assert.rejects(runWithRequestSignal(undefined, () => cap.send({ to: TOKEN, amount: '1' })), new RegExp(`changed from ${A} to ${B}`));
+  await runWithRequestSignal(undefined, () => cap.send({ to: TOKEN, amount: '1' }));
+  assert.equal(wallet.signed.length, 3);
+});
+
+test('an unsettled transaction is not forgotten as expired on the word of a node that serves another chain meanwhile', async () => {
+  let broadcastFails = true;
+  let genesis = NILE_GENESIS;
+  const wallet = fakeWallet();
+  stubFetch({
+    getblockbynum: () => ({ blockID: genesis }),
+    '/wallet/createtransaction': () => ({ txID: TX_ID, raw_data: { contract: [], expiration: 1000 } }),
+    broadcasttransaction: () => { if (broadcastFails) throw new Error('socket hang up'); return { result: true, txid: TX_ID }; },
+    // the other chain knows nothing of it, and is past its expiration; the right one holds it
+    gettransactionbyid: () => ({}),
+    gettransactioninfobyid: () => (genesis === NILE_GENESIS && !broadcastFails ? { id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' } } : {}),
+    '/wallet/getblock': () => ({ block_header: { raw_data: { timestamp: 61_001 } } }),
+  });
+  const cap = capabilityWith(wallet);
+  await assert.rejects(cap.send({ to: B, amount: '1' }), /The outcome is unknown/);
+  broadcastFails = false;
+  genesis = MAINNET_GENESIS;
+  await assert.rejects(cap.send({ to: B, amount: '1' }), /serves mainnet, but this server is configured for nile/);
+  genesis = NILE_GENESIS;
+  await assert.rejects(cap.send({ to: B, amount: '1' }), /already happened — do not send it again/);
+  assert.equal(wallet.signed.length, 1);
+});
+
+test('a receipt that leaves the call\'s outcome out is not read as success: the transaction itself is asked, as chain_get_tx does', async () => {
+  let outcome = 'REVERT';
+  stubFetch({
+    triggersmartcontract: () => ({ result: { result: true }, transaction: { txID: TX_ID, raw_data: { contract: [], expiration: 1000 } } }),
+    triggerconstantcontract: () => ({ constant_result: ['0'.repeat(64)] }),
+    ...accepted,
+    gettransactioninfobyid: () => ({ id: TX_ID, blockNumber: 9, fee: 2_600_000, log: [transferLog(TOKEN, A, B, 1n)] }),
+    gettransactionbyid: () => ({ txID: TX_ID, ret: [{ contractRet: outcome }] }),
+  });
+  const wallet = fakeWallet();
+  const cap = capabilityWith(wallet);
+  await assert.rejects(cap.send({ to: B, amount: '1', token_type: 'TRC20', contract_address: TOKEN }), /included in block 9 but its contract call failed \(REVERT\)/);
+  outcome = 'SUCCESS';
+  assert.equal((await capabilityWith(fakeWallet()).send({ to: B, amount: '1', token_type: 'TRC20', contract_address: TOKEN })).success, true);
+  // the transaction cannot be read either: its outcome is not known, and is not reported as confirmed
+  outcome = undefined;
+  const unknown = await capabilityWith(fakeWallet()).send({ to: B, amount: '1', token_type: 'TRC20', contract_address: TOKEN });
+  assert.equal(unknown.status, 'pending');
+});
+
+test('a check for an NFT the node failed without saying the contract reverted is no answer; a revert is', async () => {
+  const history = (cap) => cap.getHistory({ address: B }).then((result) => result.trc20_transfers[0]);
+  let answer = { result: { result: true, message: 'CPU timeout for constant execution' }, transaction: { ret: [{ ret: 'FAILED' }] }, constant_result: [] };
+  let asked = 0;
+  stubFetch({
+    'transactions/trc20': () => ({ data: [{ type: 'Transfer', value: '240317', token_info: { address: TOKEN } }], meta: {} }),
+    '/transactions?': () => ({ data: [], meta: {} }),
+    triggerconstantcontract: () => { asked++; return answer; },
+  });
+  const cap = capabilityWith();
+  assert.match((await history(cap)).note, /Could not check whether this token is an NFT/);
+  answer = { result: { result: true }, constant_result: ['1'.padStart(64, '0')] };
+  assert.equal((await history(cap)).token_id, '240317');
+  assert.equal(asked, 2);
+  // a contract without supportsInterface reverts: that is its answer, and is kept
+  for (const reverted of [
+    { result: { result: true, message: Buffer.from('REVERT opcode executed').toString('hex') }, constant_result: [''] },
+    { result: { result: true }, transaction: { ret: [{ contractRet: 'REVERT' }] }, constant_result: [''] },
+  ]) {
+    answer = reverted;
+    asked = 0;
+    const token = capabilityWith();
+    assert.deepEqual([(await history(token)).value, (await history(token)).note, asked], ['240317', undefined, 1]);
+  }
+});
+
+test('a history query the client cancelled stops asking: no further token is checked, no request is asked again after a rate limit', async () => {
+  const tokens = [TOKEN, NILE_WTRX, A, B];
+  let checks = 0;
+  const controller = new AbortController();
+  stubFetch({
+    'transactions/trc20': () => ({ data: tokens.map((address) => ({ type: 'Transfer', value: '1', token_info: { address } })), meta: {} }),
+    '/transactions?': () => ({ data: [], meta: {} }),
+    triggerconstantcontract: () => { checks++; controller.abort(); return { constant_result: ['0'.repeat(64)] }; },
+  });
+  await assert.rejects(runWithRequestSignal(controller.signal, () => capabilityWith().getHistory({ address: B })), /Cancelled by the client/);
+  assert.equal(checks, 1);
+
+  let asked = 0;
+  let askedBeforeCancel;
+  const waiting = new AbortController();
+  globalThis.fetch = async () => {
+    asked++;
+    setTimeout(() => { askedBeforeCancel ??= asked; waiting.abort(); }, 50);
+    return { ok: false, status: 429, statusText: 'Too Many Requests', text: async () => '{"Error":"the query server is suspended for 0 s."}' };
+  };
+  await assert.rejects(runWithRequestSignal(waiting.signal, () => capabilityWith().getAccount(A)), /cancelled by the client while waiting to ask again/);
+  assert.equal(asked, askedBeforeCancel);
+});
+
+test('a transaction for another account than the one a read answered with last is refused once, though it is the account of the transaction before', async () => {
+  stubFetch({ '/wallet/createtransaction': () => unsigned(), ...accepted });
+  let selected = A;
+  const wallet = fakeWallet({ getAddress: async () => selected });
+  const cap = capabilityWith(wallet);
+  const call = (run) => runWithRequestSignal(undefined, run);
+  await call(() => cap.getAddress());
+  selected = B;
+  assert.equal((await call(() => cap.getAddress())).address, B);
+  // back on A: the client saw B's balance last
+  selected = A;
+  await assert.rejects(call(() => cap.send({ to: TOKEN, amount: '1' })), new RegExp(`changed from ${B} to ${A}`));
+  assert.equal(wallet.signed.length, 0);
+  await call(() => cap.send({ to: TOKEN, amount: '1' }));
+  await call(() => cap.getAddress());
+  await call(() => cap.send({ to: TOKEN, amount: '1' }));
+  assert.equal(wallet.signed.length, 2);
+  // a read the client cancelled showed it nothing
+  selected = B;
+  const controller = new AbortController();
+  await runWithRequestSignal(controller.signal, async () => { await cap.getAddress(); controller.abort(); });
+  selected = A;
+  await call(() => cap.send({ to: TOKEN, amount: '1' }));
+  assert.equal(wallet.signed.length, 3);
+});
+
+test('a cancelled connect call does not take back the account another call told since', async () => {
+  stubFetch({ '/wallet/createtransaction': () => unsigned(), ...accepted });
+  let selected = A;
+  const wallet = fakeWallet({ getAddress: async () => selected });
+  const cap = capabilityWith(wallet);
+  await runWithRequestSignal(undefined, () => cap.getAddress());
+  for (const cancelled of [true, false]) {
+    selected = B;
+    // an older batch connects to B and goes on; another call connects, and its answer (B) is read
+    const controller = new AbortController();
+    let end;
+    const batch = runWithRequestSignal(controller.signal, async () => { cap.accountTold(B); await new Promise((resolve) => { end = resolve; }); });
+    await runWithRequestSignal(undefined, async () => { cap.accountTold(B); });
+    if (cancelled) controller.abort();
+    end();
+    await batch;
+    selected = A;
+    await assert.rejects(runWithRequestSignal(undefined, () => cap.send({ to: TOKEN, amount: '1' })), new RegExp(`changed from ${B} to ${A}`), `cancelled: ${cancelled}`);
+    await runWithRequestSignal(undefined, () => cap.send({ to: TOKEN, amount: '1' }));
+  }
+  assert.equal(wallet.signed.length, 2);
+});
+
+test('a cancelled connect call does not take back what a read showed before it', async () => {
+  stubFetch({ '/wallet/createtransaction': () => unsigned(), ...accepted });
+  let selected = A;
+  const wallet = fakeWallet({ getAddress: async () => selected });
+  const cap = capabilityWith(wallet);
+  await runWithRequestSignal(undefined, () => cap.getAddress());
+  selected = B;
+  // a read shows B; a connect call made beside it, which also found B, is cancelled
+  await runWithRequestSignal(undefined, () => cap.getAddress());
+  const controller = new AbortController();
+  await runWithRequestSignal(controller.signal, async () => { cap.accountTold(B); controller.abort(); });
+  selected = A;
+  await assert.rejects(runWithRequestSignal(undefined, () => cap.send({ to: TOKEN, amount: '1' })), new RegExp(`changed from ${B} to ${A}`));
+  assert.equal(wallet.signed.length, 0);
+});
+
+test('a lookup that answers neither a transaction nor {} does not let an unsettled transaction expire', async () => {
+  for (const unavailable of [{ success: false, error: 'Transaction history temporarily unavailable' }, { Error: 'unavailable' }, []]) {
+    let broadcastFails = true;
+    let lookups = unavailable;
+    const wallet = fakeWallet();
+    stubFetch({
+      '/wallet/createtransaction': () => ({ txID: TX_ID, raw_data: { contract: [], expiration: 1000 } }),
+      broadcasttransaction: () => {
+        if (broadcastFails) throw new Error('socket hang up');
+        return { result: true, txid: TX_ID };
+      },
+      gettransactionbyid: () => lookups,
+      gettransactioninfobyid: () => lookups,
+      '/wallet/getblock': () => ({ block_header: { raw_data: { timestamp: 61_001 } } }),
+    });
+    const cap = capabilityWith(wallet);
+    await assert.rejects(cap.send({ to: B, amount: '1' }), /The outcome is unknown/);
+    broadcastFails = false;
+    await assert.rejects(cap.send({ to: B, amount: '1' }), /Could not check transaction /);
+    assert.equal(wallet.signed.length, 1);
+    // the node says it has none, past the expiration: sent again
+    lookups = {};
+    await cap.send({ to: B, amount: '1' });
+    assert.equal(wallet.signed.length, 2);
+  }
+  // the receipt lookup answers oddly, the other one {}: that is no answer either
+  let broadcastFails = true;
+  const wallet = fakeWallet();
+  stubFetch({
+    '/wallet/createtransaction': () => ({ txID: TX_ID, raw_data: { contract: [], expiration: 1000 } }),
+    broadcasttransaction: () => {
+      if (broadcastFails) throw new Error('socket hang up');
+      return { result: true, txid: TX_ID };
+    },
+    gettransactionbyid: () => ({}),
+    gettransactioninfobyid: () => ({ success: false, error: 'Transaction history temporarily unavailable' }),
+    '/wallet/getblock': () => ({ block_header: { raw_data: { timestamp: 61_001 } } }),
+  });
+  const cap = capabilityWith(wallet);
+  await assert.rejects(cap.send({ to: B, amount: '1' }), /The outcome is unknown/);
+  broadcastFails = false;
+  await assert.rejects(cap.send({ to: B, amount: '1' }), /Could not check transaction .*(did not say it has none|returned no usable answer)/);
+  assert.equal(wallet.signed.length, 1);
+});
+
+test('the account shown in a batch, or by calls the client cancelled, is not one the client saw', async () => {
+  stubFetch({ '/wallet/createtransaction': () => unsigned(), ...accepted });
+  let selected = A;
+  const wallet = fakeWallet({ getAddress: async () => selected });
+  const cap = capabilityWith(wallet);
+  const call = (run, signal) => runWithRequestSignal(signal, run);
+  await call(() => cap.getAddress());
+  selected = B;
+  await call(() => cap.getAddress());
+  // back on A: a batch reads A's balance, then sends — the client has seen B last
+  selected = A;
+  await assert.rejects(call(async () => { await cap.getAddress(); return cap.send({ to: TOKEN, amount: '1' }); }), new RegExp(`changed from ${B} to ${A}`));
+  await call(() => cap.send({ to: TOKEN, amount: '1' }));
+  assert.equal(wallet.signed.length, 1);
+  // two connect calls to B, both cancelled: the client last saw A
+  selected = B;
+  for (let i = 0; i < 2; i++) {
+    const controller = new AbortController();
+    await call(async () => { cap.accountTold(B); controller.abort(); }, controller.signal);
+  }
+  await assert.rejects(call(() => cap.send({ to: TOKEN, amount: '1' })), new RegExp(`changed from ${A} to ${B}`));
+  assert.equal(wallet.signed.length, 1);
+});
+
+test('a batch acts for the account its earlier steps were told of, on a first call as on later ones', async () => {
+  stubFetch({ '/wallet/createtransaction': () => unsigned(), ...accepted });
+  let selected = A;
+  const wallet = fakeWallet({ getAddress: async () => selected });
+  const call = (run) => runWithRequestSignal(undefined, run);
+  // the first call of all reads A, and the account changes before it sends
+  let cap = capabilityWith(wallet);
+  await assert.rejects(call(async () => { await cap.getAccount(); selected = B; return cap.send({ to: TOKEN, amount: '1' }); }), new RegExp(`changed from ${A} to ${B}`));
+  // two transfers in one batch, with a switch between them
+  cap = capabilityWith(wallet);
+  selected = A;
+  await assert.rejects(call(async () => { await cap.send({ to: TOKEN, amount: '1' }); selected = B; return cap.send({ to: TOKEN, amount: '2' }); }), new RegExp(`changed from ${A} to ${B}`));
+  assert.equal(wallet.signed.length, 1);
+  // a batch that read B, with A selected again when it sends
+  selected = B;
+  await assert.rejects(call(async () => { await cap.getAccount(); selected = A; return cap.send({ to: TOKEN, amount: '1' }); }), new RegExp(`changed from ${B} to ${A}`));
+  // …and one that stays on its account goes ahead
+  await call(async () => { await cap.getAccount(); return cap.send({ to: TOKEN, amount: '1' }); });
+  assert.equal(wallet.signed.length, 2);
+});
+
+test('the account a call acted for is not forgotten however many reads follow', async () => {
+  stubFetch({ '/wallet/createtransaction': () => unsigned(), ...accepted });
+  let selected = A;
+  const wallet = fakeWallet({ getAddress: async () => selected });
+  const cap = capabilityWith(wallet);
+  const call = (run) => runWithRequestSignal(undefined, run);
+  await call(() => cap.send({ to: TOKEN, amount: '1' }));
+  for (let i = 0; i < 1500; i++) {
+    selected = i % 2 ? A : B;
+    await call(() => cap.getAddress());
+  }
+  selected = B;
+  await call(() => cap.getAddress());
+  await assert.rejects(call(() => cap.send({ to: TOKEN, amount: '1' })), new RegExp(`changed from ${A} to ${B}`));
+  assert.equal(wallet.signed.length, 1);
+  // …nor what a request made long before them, still waiting, had been shown
+  selected = A;
+  await call(async () => cap.accountTold(A));
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const waiting = call(async () => { await gate; return cap.send({ to: TOKEN, amount: '1' }); });
+  // (the client confirms B meanwhile, in another call)
+  selected = B;
+  await call(async () => cap.accountTold(B));
+  for (let i = 0; i < 1500; i++) {
+    selected = i % 2 ? A : B;
+    await call(() => cap.getAddress());
+  }
+  selected = B;
+  release();
+  await assert.rejects(waiting, new RegExp(`changed from ${A} to ${B}`));
+  assert.equal(wallet.signed.length, 1);
+});
+
+test('a broadcast answered by a gateway, not by a node that refused it, has an unknown outcome: the retry checks it first', async () => {
+  for (const answer of [{ code: 'GATEWAY_TIMEOUT', message: 'upstream response timed out' }, { Error: 'upstream response timed out' }]) {
+    let lookups = {};
+    stubFetch({
+      '/wallet/createtransaction': () => unsigned(),
+      broadcasttransaction: () => answer,
+      gettransactionbyid: () => lookups,
+      gettransactioninfobyid: () => lookups,
+    });
+    const wallet = fakeWallet();
+    const cap = capabilityWith(wallet);
+    await assert.rejects(cap.send({ to: B, amount: '1' }), /^Error: The outcome is unknown \(the answer to the broadcast \(.*upstream response timed out\) is not one of a node that refused it\)/);
+    // it landed meanwhile: the retry is told so, and sends nothing
+    lookups = undefined;
+    stubFetch({
+      '/wallet/createtransaction': () => unsigned(),
+      broadcasttransaction: () => answer,
+      gettransactionbyid: (body) => ({ txID: body.value }),
+      gettransactioninfobyid: (body) => ({ id: body.value, blockNumber: 3 }),
+    });
+    await assert.rejects(cap.send({ to: B, amount: '1' }), /already happened — do not send it again/);
+    assert.equal(wallet.signed.length, 1);
+  }
+  // a node's own refusal: nothing was sent
+  stubFetch({ '/wallet/createtransaction': () => unsigned(), broadcasttransaction: () => ({ code: 'SIGERROR', message: 'bad signature' }), gettransactionbyid: () => ({}), gettransactioninfobyid: () => ({}) });
+  await assert.rejects(capabilityWith(fakeWallet()).send({ to: B, amount: '1' }), /bad signature \(transaction .* was not broadcast\)/);
+});
+
+test('a receipt with an entry that is no event among its events is read for the ones it has', async () => {
+  const { result } = await sendTrc20With({ id: TX_ID, blockNumber: 7, receipt: { result: 'SUCCESS' }, log: [null, { topics: null }, transferLog(TOKEN, A, B, 100n)] }, 1, '100');
+  assert.equal(result.message, `Sent 100 TRC20(${TOKEN}) to ${B}, from account ${A}. Its block is not final yet (about a minute): should its outcome change, a later transaction tells it, and so does chain_get_tx`);
+});
+
+test('a contract call whose outcome neither record tells yet is not told as succeeded', async () => {
+  const call = { type: 'TriggerSmartContract', parameter: { value: { contract_address: '41' + '11'.repeat(20), owner_address: '41' + '22'.repeat(20), data: 'a9059cbb' + '0'.repeat(128) } } };
+  stubFetch({ gettransactionbyid: () => ({ txID: TX_ID, raw_data: { contract: [call] } }), gettransactioninfobyid: () => ({ id: TX_ID, blockNumber: 18 }) });
+  const told = await capabilityWith(fakeWallet()).getTransaction(TX_ID);
+  assert.equal(told.result, undefined);
+  assert.match(told.note, /not recorded yet: ask again/);
+  assert.equal(told.token_transfer, undefined);
+});
+
+test('an account answered for another address than the one asked for tells nothing', async () => {
+  stubFetch({ '/wallet/getaccount': () => ({ address: B, balance: 12_300_000 }), getaccountresource: () => ({}), '/wallet/createtransaction': () => unsigned(), ...accepted });
+  const wallet = fakeWallet();
+  await assert.rejects(capabilityWith(wallet).getAccount(A), new RegExp(`answered for another account \\(${B}\\) than the one asked for \\(${A}\\)`));
+  // nor is a transfer checked against it
+  await assert.rejects(capabilityWith(wallet).send({ to: TOKEN, amount: '1' }), /answered for another account/);
+  assert.equal(wallet.signed.length, 0);
+});
+
+test('a node that answers a query with an error or a list tells no balance and no missing transaction', async () => {
+  for (const unavailable of [{ success: false, error: 'temporarily unavailable' }, []]) {
+    stubFetch({ getaccount: () => unavailable, gettransactionbyid: () => unavailable, gettransactioninfobyid: () => unavailable });
+    const cap = capabilityWith(fakeWallet());
+    await assert.rejects(cap.getAccount(A), /returned no usable answer/);
+    await assert.rejects(cap.getTransaction(TX_ID), /returned no usable answer/);
+  }
+  // only {} from both says a transaction is not on-chain
+  stubFetch({ gettransactionbyid: () => ({}), gettransactioninfobyid: () => ({ message: 'busy' }) });
+  await assert.rejects(capabilityWith(fakeWallet()).getTransaction(TX_ID), /nor said it has none/);
+});
+
+test('a contract call is failed when its receipt or the transaction itself says so', async () => {
+  let ret = 'REVERT';
+  stubFetch({
+    triggersmartcontract: () => ({ result: { result: true }, transaction: { txID: TX_ID, raw_data: { contract: [], expiration: 1000 } } }),
+    triggerconstantcontract: () => ({ constant_result: ['0'.repeat(64)] }),
+    ...accepted,
+    gettransactioninfobyid: () => ({ id: TX_ID, blockNumber: 9, receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B, 1n)] }),
+    gettransactionbyid: () => ({ txID: TX_ID, ret: [{ contractRet: ret }] }),
+  });
+  const send = () => capabilityWith(fakeWallet()).send({ to: B, amount: '1', token_type: 'TRC20', contract_address: TOKEN });
+  await assert.rejects(send(), /included in block 9 but its contract call failed \(REVERT\)/);
+  // the transaction cannot be read: the receipt tells it
+  ret = undefined;
+  assert.equal((await send()).status, 'confirmed');
+});
+
+test('an earlier contract call in a block whose outcome cannot be read is checked again, not told to have happened', async () => {
+  let broadcastFails = true;
+  let ret;
+  const wallet = fakeWallet();
+  stubFetch({
+    triggersmartcontract: () => ({ result: { result: true }, transaction: { txID: TX_ID, raw_data: { contract: [], expiration: 1000 } } }),
+    triggerconstantcontract: () => ({ constant_result: ['f'.repeat(64)] }),
+    broadcasttransaction: () => {
+      if (broadcastFails) throw new Error('socket hang up');
+      return { result: true, txid: TX_ID };
+    },
+    gettransactioninfobyid: () => (broadcastFails ? {} : { id: TX_ID, blockNumber: 7 }),
+    gettransactionbyid: () => (ret ? { txID: TX_ID, ret: [{ contractRet: ret }] } : {}),
+  });
+  const cap = capabilityWith(wallet);
+  const send = () => cap.send({ to: B, amount: '1', token_type: 'TRC20', contract_address: TOKEN });
+  await assert.rejects(send(), /The outcome is unknown/);
+  broadcastFails = false;
+  const unknown = await send().catch((err) => err.message);
+  assert.match(unknown, /Could not check transaction .*leaves out whether its contract call succeeded/);
+  assert.doesNotMatch(unknown, /already happened/);
+  ret = 'REVERT';
+  await assert.rejects(send(), /contract call failed, so it did not happen/);
+  assert.equal(wallet.signed.length, 1);
+});
+
+test('a read or a transfer that failed showed the client no account', async () => {
+  let failing = false;
+  stubFetch({
+    '/wallet/createtransaction': () => { if (failing) throw new Error('node unavailable'); return unsigned(); },
+    '/wallet/getaccount': (body) => { if (failing) throw new Error('node unavailable'); return { address: body.address, balance: 5_000_000 }; },
+    getaccountresource: () => ({}),
+    ...accepted,
+  });
+  let selected = A;
+  const wallet = fakeWallet({ getAddress: async () => selected });
+  const cap = capabilityWith(wallet);
+  const call = (run) => runWithRequestSignal(undefined, run);
+  await call(() => cap.getAddress());
+  selected = B;
+  await call(() => cap.getAddress());
+  // back on A: a balance read and a transfer fail, naming no account — the client saw B last
+  selected = A;
+  failing = true;
+  await assert.rejects(call(() => cap.getAccount()), /node unavailable/);
+  await assert.rejects(call(() => cap.send({ to: TOKEN, amount: '1' })), new RegExp(`changed from ${B} to ${A}`));
+  // (that refusal named A: the next one fails on the node, and still names none)
+  await assert.rejects(call(() => cap.send({ to: TOKEN, amount: '1' })), /node unavailable/);
+  selected = B;
+  failing = false;
+  await assert.rejects(call(() => cap.send({ to: TOKEN, amount: '1' })), new RegExp(`changed from ${A} to ${B}`));
+  assert.equal(wallet.signed.length, 0);
+  // a first transfer that failed named no account either: the next one, after a switch, is not refused
+  const fresh = capabilityWith(wallet);
+  selected = A;
+  failing = true;
+  await assert.rejects(call(() => fresh.send({ to: TOKEN, amount: '1' })), /node unavailable/);
+  selected = B;
+  failing = false;
+  await call(() => fresh.send({ to: TOKEN, amount: '1' }));
+  assert.equal(wallet.signed.length, 1);
+});
+
+test('a contract call whose records still say DEFAULT, the value before it has run, has not failed: it stays open', async () => {
+  let ran = false;
+  const wallet = fakeWallet();
+  const outcome = () => (ran ? 'SUCCESS' : 'DEFAULT');
+  stubFetch({
+    '/wallet/triggersmartcontract': () => ({ result: { result: true }, transaction: { txID: TX_ID, raw_data: { contract: [], expiration: 1000 } } }),
+    '/wallet/broadcasttransaction': () => ({ result: true, txid: TX_ID }),
+    gettransactioninfobyid: () => ({ id: TX_ID, blockNumber: 7, receipt: { result: outcome() }, ...(ran ? { log: [transferLog(TOKEN, A, B)] } : {}) }),
+    gettransactionbyid: () => ({ txID: TX_ID, raw_data: { contract: [{ type: 'TriggerSmartContract', parameter: { value: {} } }] }, ret: [{ contractRet: outcome() }] }),
+  });
+  const cap = capabilityWith(wallet);
+  const send = () => cap.send({ to: B, amount: '1', token_type: 'TRC20', contract_address: TOKEN });
+  const first = await send();
+  assert.equal(first.status, 'pending');
+  for (let i = 0; i < 2; i++) await assert.rejects(send(), /Could not check transaction .* leaves out whether its contract call succeeded/);
+  const looked = await cap.getTransaction(TX_ID);
+  assert.equal(looked.result, undefined);
+  assert.match(looked.note, /not recorded yet/);
+  ran = true;
+  await assert.rejects(send(), /already happened — do not send it again/);
+  assert.equal(wallet.signed.length, 1);
+});
+
+test('an expired transaction the record of final blocks holds is not forgotten, and chain_get_tx finds it there', async () => {
+  let broadcastFails = true;
+  const wallet = fakeWallet();
+  stubFetch({
+    '/wallet/createtransaction': () => ({ txID: TX_ID, raw_data: { contract: [], expiration: 1000 } }),
+    broadcasttransaction: () => {
+      if (broadcastFails) throw new Error('socket hang up');
+      return { result: true, txid: TX_ID };
+    },
+    // (a node that lags: neither of its lookups knows it)
+    '/wallet/gettransactionbyid': () => ({}),
+    '/walletsolidity/gettransactionbyid': () => ({ txID: TX_ID, raw_data: { contract: [{ type: 'TransferContract' }] }, ret: [{ contractRet: 'SUCCESS' }] }),
+    gettransactioninfobyid: () => ({}),
+    '/wallet/getblock': () => ({ block_header: { raw_data: { timestamp: 120_000 } } }),
+  });
+  const cap = capabilityWith(wallet);
+  await assert.rejects(cap.send({ to: B, amount: '1' }), /The outcome is unknown/);
+  broadcastFails = false;
+  const looked = await cap.getTransaction(TX_ID);
+  assert.equal(looked.found, true);
+  assert.equal(looked.result, 'SUCCESS');
+  await assert.rejects(cap.send({ to: B, amount: '1' }), new RegExp(`Transaction ${TX_ID}, sent earlier without a known outcome, is on-chain`));
+  assert.equal(wallet.signed.length, 1);
+});
+
+test('a token list TronGrid gives for another account is not told as the one asked for', async () => {
+  stubFetch({ '/v1/accounts/': () => ({ data: [{ address: addressToHex(B), trc20: [{ [TOKEN]: '250' }] }] }) });
+  await assert.rejects(capabilityWith().getTokens(A), new RegExp(`answered for another account \\(${addressToHex(B)}\\) than the one asked for \\(${A}\\)`));
+  stubFetch({ '/v1/accounts/': (_, url) => ({ data: [{ address: addressToHex(accountIn(url)), trc20: [{ [TOKEN]: '10' }] }] }) });
+  assert.equal((await capabilityWith().getTokens(A)).trc20.length, 1);
+});
+
+test('a history fingerprint pages only the account it was given for', async () => {
+  stubFetch({
+    'transactions/trc20': () => ({ data: [], meta: { fingerprint: 'T2' } }),
+    '/transactions?': () => ({ data: [{ txID: 'tx-1' }], meta: { fingerprint: 'X2' } }),
+  });
+  const cap = capabilityWith();
+  const first = await cap.getHistory({ address: A, limit: 1 });
+  await assert.rejects(cap.getHistory({ address: B, limit: 1, fingerprint: first.fingerprint }), new RegExp(`pages the history of ${A}, not of ${B}`));
+  assert.deepEqual((await cap.getHistory({ address: A, limit: 1, fingerprint: first.fingerprint })).transactions, [{ txID: 'tx-1' }]);
+});
+
+test('an earlier transaction is judged by the record of final blocks, which chain_get_tx tells too, not by the latest blocks', async () => {
+  for (const [live, final, expected, received] of [
+    // the latest blocks tell a failure, the final ones the transfer: it happened
+    [{ receipt: { result: 'REVERT' } }, { receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B)] }, /\(the recipient received 1\)\. .*already happened — do not send it again/, '1'],
+    // …and the other way round: it did not
+    [{ receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B)] }, { receipt: { result: 'REVERT' } }, /its contract call failed, so it did not happen/, '0'],
+  ]) {
+    let landed = false;
+    let settled = false;
+    const giveUp = new AbortController();
+    const wallet = fakeWallet();
+    const record = (info, ret) => ({ id: TX_ID, blockNumber: 7, ...info, ret });
+    stubFetch({
+      '/wallet/triggersmartcontract': () => ({ result: { result: true }, transaction: { txID: TX_ID, raw_data: { contract: [], expiration: 1000 } } }),
+      '/wallet/broadcasttransaction': () => { throw new Error('socket hang up'); },
+      '/wallet/gettransactioninfobyid': () => { if (landed) giveUp.abort(); return landed ? record(live) : {}; },
+      '/walletsolidity/gettransactioninfobyid': () => (settled ? record(final) : {}),
+      '/wallet/gettransactionbyid': () => (landed ? { txID: TX_ID, raw_data: { contract: [{ type: 'TriggerSmartContract', parameter: { value: { owner_address: addressToHex(A), contract_address: addressToHex(TOKEN), data: 'a9059cbb' + addressToHex(B).slice(2).padStart(64, '0') + '1'.padStart(64, '0') } } }] }, ret: [{ contractRet: live.receipt.result }] } : {}),
+      '/walletsolidity/gettransactionbyid': () => (settled ? { txID: TX_ID, raw_data: { contract: [{ type: 'TriggerSmartContract', parameter: { value: { owner_address: addressToHex(A), contract_address: addressToHex(TOKEN), data: 'a9059cbb' + addressToHex(B).slice(2).padStart(64, '0') + '1'.padStart(64, '0') } } }] }, ret: [{ contractRet: final.receipt.result }] } : {}),
+      '/wallet/getblock': () => ({ block_header: { raw_data: { timestamp: 500 } } }),
+    });
+    const cap = capabilityWith(wallet);
+    const send = () => cap.send({ to: B, amount: '1', token_type: 'TRC20', contract_address: TOKEN });
+    await assert.rejects(send(), /The outcome is unknown/);
+    landed = true;
+    // (waited for until final: refused, as the client gives up meanwhile)
+    await assert.rejects(runWithRequestSignal(giveUp.signal, send), /is in block 7, which is not final yet/);
+    const early = await cap.getTransaction(TX_ID);
+    assert.equal(early.final, false);
+    assert.match(early.note, /not final yet/);
+    settled = true;
+    const told = await cap.getTransaction(TX_ID);
+    assert.equal(told.final, true);
+    assert.equal(told.token_transfer.received, received);
+    await assert.rejects(send(), expected);
+    assert.equal(wallet.signed.length, 1);
+  }
+});
+
+test('an earlier transaction counts as expired only once the final blocks are past its expiration, and not while their record holds it', async () => {
+  for (const finalReceipt of [false, true]) {
+    let finalTime = 500;
+    let broadcastFails = true;
+    const wallet = fakeWallet();
+    stubFetch({
+      '/wallet/createtransaction': () => ({ txID: TX_ID, raw_data: { contract: [], expiration: 1000 } }),
+      broadcasttransaction: () => {
+        if (broadcastFails) throw new Error('socket hang up');
+        return { result: true, txid: TX_ID };
+      },
+      gettransactionbyid: () => ({}),
+      '/wallet/gettransactioninfobyid': () => ({}),
+      // (a final record whose receipt lookup knows it, though its transaction lookup does not)
+      '/walletsolidity/gettransactioninfobyid': () => (finalReceipt ? { id: TX_ID, blockNumber: 7 } : {}),
+      // the latest blocks are long past its expiration
+      '/wallet/getblock': () => ({ block_header: { raw_data: { timestamp: 1_000_000 } } }),
+      '/walletsolidity/getblock': () => ({ block_header: { raw_data: { timestamp: finalTime } } }),
+    });
+    const cap = capabilityWith(wallet);
+    await assert.rejects(cap.send({ to: B, amount: '1' }), /The outcome is unknown/);
+    broadcastFails = false;
+    if (finalReceipt) {
+      await assert.rejects(cap.send({ to: B, amount: '1' }), /is now on-chain in block 7\. .*already happened/);
+      assert.equal(wallet.signed.length, 1);
+      continue;
+    }
+    await assert.rejects(cap.send({ to: B, amount: '1' }), new RegExp(`Transaction ${TX_ID}, sent earlier, has no outcome yet`));
+    finalTime = 61_001;
+    await cap.send({ to: B, amount: '1' });
+    assert.equal(wallet.signed.length, 2);
+  }
+});
+
+test('a history fingerprint of an earlier version, which named no account, is refused as such', async () => {
+  const earlier = 'tl1:' + Buffer.from(JSON.stringify({ tx: 'page-two', trc20: null })).toString('base64url');
+  await assert.rejects(capabilityWith().getHistory({ address: A, fingerprint: earlier }), /returned by an earlier version of this server and no longer pages: ask again without a fingerprint, from the first page/);
+});
+
+const SCAN = (() => {
+  // (made on block 0x10005, of hash …1122334455667788…; it expires at 1000, the final blocks run to 0x10010)
+  const made = 0x10005;
+  const blockId = (num, hash = '1122334455667788') => num.toString(16).padStart(16, '0') + hash + '0'.repeat(32);
+  const held = { txID: TX_ID, raw_data_hex: '0a02abab', signature: ['5151'], ret: [{ contractRet: 'SUCCESS' }] };
+  const other = { txID: txIdOf('0a02cdcd'), raw_data_hex: '0a02cdcd', signature: [], ret: [{ contractRet: 'SUCCESS' }] };
+  const onChain = /is on-chain in final block 65543\. This transaction was not started: if it repeats that one, it already happened/;
+  const check = async (cases) => {
+  for (const [holding, madeOn, expected, { late = 0, given = (txs) => txs, heads = [0x10010], liveBody = false, liveDown = false, liveStuck = false, misnamed = false, noRoot = false } = {}] of cases) {
+    let broadcastFails = true;
+    const ranges = [];
+    const wallet = fakeWallet();
+    let reads = 0;
+    const head = () => heads[Math.min(reads++, heads.length - 1)] + late;
+    const header = (num) => ({ number: num, timestamp: num < 0x1000a ? 900 : 2000 });
+    stubFetch({
+      '/wallet/createtransaction': () => ({ txID: TX_ID, raw_data: { contract: [], expiration: 1000, ref_block_bytes: '0005', ref_block_hash: '1122334455667788' } }),
+      broadcasttransaction: () => {
+        if (broadcastFails) throw new Error('socket hang up');
+        return { result: true, txid: TX_ID };
+      },
+      '/wallet/gettransactionbyid': () => (liveBody && !broadcastFails ? { txID: TX_ID } : {}),
+      '/walletsolidity/gettransactionbyid': () => ({}),
+      '/wallet/gettransactioninfobyid': () => { if (liveDown && !broadcastFails) throw new Error('503: service unavailable'); return liveStuck && !broadcastFails ? { id: TX_ID, blockNumber: 0x10007 } : {}; },
+      '/walletsolidity/gettransactioninfobyid': () => ({}),
+      '/wallet/getblock': () => ({ block_header: { raw_data: { timestamp: 1_000_000 } } }),
+      getblockbynum: (body) => (body.num === 0 ? { blockID: NILE_GENESIS } : madeOn === '' ? {} : { blockID: blockId(body.num, madeOn), block_header: { raw_data: header(body.num) } }),
+      '/walletsolidity/getblockbylimitnext': (body) => {
+        ranges.push([body.startNum, body.endNum]);
+        return { block: Array.from({ length: body.endNum - body.startNum }, (_, i) => body.startNum + i).reverse().map((num) => {
+          const transactions = num === holding ? (misnamed ? [{ ...other, txID: TX_ID }] : [other, held]) : num === 0x10006 ? [other] : [];
+          return {
+            blockID: blockId(num),
+            block_header: { raw_data: { ...header(num), ...(noRoot && !transactions.length ? {} : { txTrieRoot: transactionsRoot(transactions) }) } },
+            ...(transactions.length && given(transactions) ? { transactions: given(transactions) } : {}),
+          };
+        }) };
+      },
+      // (listed after the range of blocks, whose path holds this one's)
+      '/walletsolidity/getblock': () => { const number = head(); return { blockID: blockId(number), block_header: { raw_data: { number, timestamp: 1_000_000 + late * 3000 - (0x10010 - number) * 3000 } } }; },
+    });
+    const cap = capabilityWith(wallet);
+    await assert.rejects(cap.send({ to: B, amount: '1' }), /The outcome is unknown/);
+    broadcastFails = false;
+    reads = 0;
+    if (expected) {
+      await assert.rejects(cap.send({ to: B, amount: '1' }), expected);
+      assert.equal(wallet.signed.length, 1);
+      if (expected !== onChain && !String(expected).includes('final block 65543\\. ')) continue;
+    }
+    await cap.send({ to: B, amount: '1' });
+    assert.equal(wallet.signed.length, 2);
+    // looked through once, from the block after the one it was made on, up to the first past its expiration
+    if (madeOn === undefined && !late && !expected) assert.deepEqual(ranges, [[made + 1, 0x10011]]);
+  }
+  };
+  return { check, onChain, held };
+})();
+
+test('an earlier transaction past its expiration that no lookup finds by its id is looked for in the final blocks it could be in', async () => {
+  const { onChain } = SCAN;
+  await SCAN.check([
+    [0x10007, undefined, onChain],
+    // …looked for days later, when later blocks end in the same two bytes
+    [0x10007, undefined, /is on-chain in final block 65543\. /, { late: 86_400 }],
+    // in none of them: it expired without landing — nor in one past its expiration, which takes no such transaction in
+    [0x1000f, undefined, null],
+    // …though the latest blocks of some node still hold it: a block dropped since
+    [0x1000f, undefined, null, { liveBody: true }],
+    // …or their record cannot be read: the final blocks tell it alone
+    [0x1000f, undefined, null, { liveDown: true }],
+    // …or a node, stuck or on a fork dropped since, still tells it in a block: not waited on for good
+    [0x1000f, undefined, null, { liveStuck: true }],
+    // a block that names it among its transactions, though none of them is it (told by what each holds, not the id given)
+    [0x10007, undefined, null, { misnamed: true }],
+    // made on another block of that number: valid on another chain only
+    [0x10007, 'ffffffffffffffff', null],
+  ]);
+});
+
+test('final blocks looked through for an earlier transaction prove it is in none of them only if every one was read whole, up to past its expiration', async () => {
+  const { onChain, held } = SCAN;
+  await SCAN.check([
+    // the block it was made on cannot be read: nothing is settled
+    [0x10007, '', /Could not check transaction .*: could not read final block 65541, the one/],
+    // blocks given without their transactions (or some of them) prove nothing
+    [0x10007, undefined, /final block 65542, which .* could be in, was given without all of its transactions/, { given: () => undefined }],
+    // …such as the one looked for, left out of the block that holds it
+    [0x10007, undefined, /final block 65543, which .* could be in, was given without all of its transactions/, { given: (txs) => txs.filter((tx) => tx !== held) }],
+    // the latest final block that told it expired is the one looked up to: another read may reach a node behind it
+    [0x10007, undefined, onChain, { heads: [0x10010, 0x10006] }],
+    // final blocks that stop short of its expiration prove nothing
+    [0x10007, undefined, /the final blocks read \(up to 65542\) do not reach past the expiration/, { heads: [0x10006] }],
+    // nor does a block whose header leaves out the root of its transactions (an empty one names the zero hash)
+    [0x1000f, undefined, /final block 65543, which .* could be in, was given without all of its transactions/, { noRoot: true }],
+  ]);
+});
+
+test('the final blocks looked through for an earlier transaction are not read on once its request is cancelled', async () => {
+  const blockId = (num) => num.toString(16).padStart(16, '0') + '1122334455667788' + '0'.repeat(32);
+  let broadcastFails = true;
+  const ranges = [];
+  const giveUp = new AbortController();
+  const wallet = fakeWallet();
+  // (made on block 0x10005; the final blocks reach past its expiration only some 300 blocks on)
+  stubFetch({
+    '/wallet/createtransaction': () => ({ txID: TX_ID, raw_data: { contract: [], expiration: 1000, ref_block_bytes: '0005', ref_block_hash: '1122334455667788' } }),
+    broadcasttransaction: () => { if (broadcastFails) throw new Error('socket hang up'); return { result: true, txid: TX_ID }; },
+    gettransactionbyid: () => ({}),
+    gettransactioninfobyid: () => ({}),
+    getblockbynum: (body) => (body.num === 0 ? { blockID: NILE_GENESIS } : { blockID: blockId(body.num), block_header: { raw_data: { number: body.num, timestamp: 0 } } }),
+    '/walletsolidity/getblockbylimitnext': (body) => {
+      ranges.push(body.startNum);
+      giveUp.abort(); // the client gives up while the first range is read
+      return { block: Array.from({ length: body.endNum - body.startNum }, (_, i) => ({ blockID: blockId(body.startNum + i), block_header: { raw_data: { number: body.startNum + i, timestamp: body.startNum + i > 0x10130 ? 2000 : 900, txTrieRoot: '0'.repeat(64) } } })) };
+    },
+    '/walletsolidity/getblock': () => ({ blockID: blockId(0x10140), block_header: { raw_data: { number: 0x10140, timestamp: 1_000_000 } } }),
+  });
+  const cap = capabilityWith(wallet);
+  await assert.rejects(cap.send({ to: B, amount: '1' }), /The outcome is unknown/);
+  broadcastFails = false;
+  await assert.rejects(runWithRequestSignal(giveUp.signal, () => cap.send({ to: B, amount: '1' })), /cancelled while the final blocks were looked through/);
+  assert.deepEqual(ranges, [0x10006]);
+  assert.equal(wallet.signed.length, 1);
+});
+
+test('a token transfer told from a block not final yet is checked again by the next transaction, which tells it if it changed', async () => {
+  const transferTo = (to, amount) => ({ type: 'TriggerSmartContract', parameter: { value: { owner_address: addressToHex(A), contract_address: addressToHex(TOKEN), data: 'a9059cbb' + addressToHex(to).slice(2).padStart(64, '0') + amount.toString(16).padStart(64, '0') } } });
+  for (const [live, final, first, next] of [
+    // told failed; final, it happened: its retry is refused
+    [{ receipt: { result: 'REVERT' } }, { receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B)] },
+      /^The outcome is unknown|contract call failed \(REVERT\).*That block is not final yet/, /What its reply told has changed: .*\(the recipient received 1\)\. .*already happened — do not send it again/],
+    // told sent; final, it failed
+    [{ receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B)] }, { receipt: { result: 'REVERT' } },
+      null, /What its reply told has changed: .*but its contract call failed, so it did not happen/],
+    // told sent, and so it stays: the next one goes ahead
+    [{ receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B)] }, { receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B)] }, null, null],
+    // told failed, and so it stays: its retry goes ahead
+    [{ receipt: { result: 'REVERT' } }, { receipt: { result: 'REVERT' } }, /contract call failed/, null],
+  ]) {
+    let settled = false;
+    let sent = 0;
+    const wallet = fakeWallet();
+    stubFetch({
+      '/wallet/triggersmartcontract': () => ({ result: { result: true }, transaction: { txID: TX_ID, raw_data: { contract: [], expiration: 1000 } } }),
+      '/wallet/broadcasttransaction': () => { sent++; return { result: true, txid: TX_ID }; },
+      '/wallet/gettransactioninfobyid': () => ({ id: TX_ID, blockNumber: 7, ...live }),
+      '/wallet/gettransactionbyid': () => ({ txID: TX_ID, raw_data: { contract: [transferTo(B, 1n)] }, ret: [{ contractRet: live.receipt.result }] }),
+      '/walletsolidity/gettransactioninfobyid': () => (settled ? { id: TX_ID, blockNumber: 7, ...final } : {}),
+      '/walletsolidity/gettransactionbyid': () => (settled ? { txID: TX_ID, raw_data: { contract: [transferTo(B, 1n)] }, ret: [{ contractRet: final.receipt.result }] } : {}),
+    });
+    const cap = capabilityWith(wallet);
+    const send = () => cap.send({ to: B, amount: '1', token_type: 'TRC20', contract_address: TOKEN });
+    if (first) await assert.rejects(send(), first);
+    else assert.match((await send()).message, /^Sent 1 .*Its block is not final yet/);
+    settled = true;
+    if (next) {
+      await assert.rejects(send(), next);
+      assert.equal(sent, 1);
+    }
+    await send().catch(() => {});
+    assert.equal(sent, 2);
+  }
+});
+
+test('a transfer told as sent from a block not final yet does not hold up the next one; told as failed, it does', async () => {
+  const transferTo = { type: 'TriggerSmartContract', parameter: { value: { owner_address: addressToHex(A), contract_address: addressToHex(TOKEN), data: 'a9059cbb' + addressToHex(B).slice(2).padStart(64, '0') + '1'.padStart(64, '0') } } };
+  for (const result of ['SUCCESS', 'REVERT']) {
+    let settled = false;
+    let built = 0;
+    let retrying = false;
+    const giveUp = new AbortController();
+    const wallet = fakeWallet();
+    const ids = [TX_ID, txIdOf('0a02cdcd')];
+    stubFetch({
+      '/wallet/triggersmartcontract': () => ({ result: { result: true }, transaction: { txID: ids[built++] ?? ids[1], raw_data: { contract: [], expiration: Date.now() + 60_000 } } }),
+      '/wallet/broadcasttransaction': (body) => ({ result: true, txid: body.txID }),
+      '/wallet/gettransactioninfobyid': (body) => {
+        if (retrying) giveUp.abort();
+        return { id: body.value, blockNumber: 7, receipt: { result: body.value === TX_ID ? result : 'SUCCESS' }, log: body.value === TX_ID && result === 'REVERT' ? [] : [transferLog(TOKEN, A, B)] };
+      },
+      '/wallet/gettransactionbyid': (body) => ({ txID: body.value, raw_data: { contract: [transferTo] }, ret: [{ contractRet: body.value === TX_ID ? result : 'SUCCESS' }] }),
+      // the first one's block is not final yet; then it is, and it failed
+      '/walletsolidity/gettransactioninfobyid': (body) => (settled && body.value === TX_ID ? { id: TX_ID, blockNumber: 7, receipt: { result: 'REVERT' } } : {}),
+      '/walletsolidity/gettransactionbyid': (body) => (settled && body.value === TX_ID ? { txID: TX_ID, raw_data: { contract: [transferTo] }, ret: [{ contractRet: 'REVERT' }] } : {}),
+      '/walletsolidity/getblock': () => ({ block_header: { raw_data: { number: 7, timestamp: Date.now() - 60_000 } } }),
+    });
+    const cap = capabilityWith(wallet);
+    const send = () => cap.send({ to: B, amount: '1', token_type: 'TRC20', contract_address: TOKEN });
+    if (result === 'SUCCESS') {
+      await send();
+      // the next one goes ahead at once, as in a batch: nothing is retried
+      const started = Date.now();
+      await send();
+      assert.ok(Date.now() - started < 2000);
+      assert.equal(wallet.signed.length, 2);
+      // once final, it failed: a later call is told so, once
+      settled = true;
+      await assert.rejects(send(), new RegExp(`What its reply told has changed: transaction ${TX_ID}, .*but its contract call failed, so it did not happen`));
+      await send();
+      assert.equal(wallet.signed.length, 3);
+    } else {
+      await assert.rejects(send(), /contract call failed \(REVERT\).*That block is not final yet/);
+      // its retry waits for that block to be final (given up here), and sends nothing
+      retrying = true;
+      await assert.rejects(runWithRequestSignal(giveUp.signal, send), /is in block 7, which is not final yet/);
+      assert.equal(wallet.signed.length, 1);
+    }
+  }
+});
+
+test('a transfer told as sent to a client that cancels while the next call checks it is not taken as told by that call', async () => {
+  const first = new AbortController();
+  let checking = false;
+  const wallet = fakeWallet();
+  stubFetch({
+    '/wallet/createtransaction': () => ({ txID: wallet.signed.length ? txIdOf('0a02cdcd') : TX_ID, raw_data: { contract: [], expiration: Date.now() + 60_000 } }),
+    broadcasttransaction: (body) => ({ result: true, txid: body.txID }),
+    // final at once; the first one's client gives up while the next call looks it up
+    gettransactioninfobyid: (body) => { if (checking) first.abort(); return { id: body.value, blockNumber: 7 }; },
+    gettransactionbyid: (body) => ({ txID: body.value }),
+  });
+  const cap = capabilityWith(wallet);
+  await runWithRequestSignal(first.signal, () => cap.send({ to: B, amount: '1' }));
+  checking = true;
+  // its client never read "sent": the next call is told it went through, and sends nothing
+  await assert.rejects(cap.send({ to: B, amount: '1' }), /is now on-chain in block 7\. .*already happened/);
+  assert.equal(wallet.signed.length, 1);
+});
+
+test('a contract call in a final block whose final receipt cannot be read yet is not judged by any other record: its retry waits for that receipt', async () => {
+  const transferTo = { type: 'TriggerSmartContract', parameter: { value: { owner_address: addressToHex(A), contract_address: addressToHex(TOKEN), data: 'a9059cbb' + addressToHex(B).slice(2).padStart(64, '0') + '1'.padStart(64, '0') } } };
+  // told failed; the transaction in a final block says it succeeded, and a
+  // receipt of the latest blocks that it moved nothing: neither tells it
+  for (const [told, finalReceipt, expected] of [
+    ['REVERT', { receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B)] }, /What its reply told has changed: .*\(the recipient received 1\)\. .*already happened — do not send it again/],
+    ['REVERT', { receipt: { result: 'REVERT' } }, null],
+    // (no answer at first: told nothing)
+    [null, { receipt: { result: 'SUCCESS' }, log: [] }, /is now on-chain in block 7, but its receipt records no transfer to .*: the token did not move it/],
+  ]) {
+    let stage = 'sent';
+    let built = 0;
+    const giveUp = new AbortController();
+    const wallet = fakeWallet();
+    // (the one sent after is another, which goes through)
+    const later = txIdOf('0a02cdcd');
+    stubFetch({
+      '/wallet/triggersmartcontract': () => ({ result: { result: true }, transaction: { txID: built++ ? later : TX_ID, raw_data: { contract: [], expiration: Date.now() + 60_000 } } }),
+      '/wallet/broadcasttransaction': (body) => { if (told === null && stage === 'sent') throw new Error('socket hang up'); return { result: true, txid: body.txID }; },
+      '/wallet/gettransactioninfobyid': (body) => {
+        if (body.value === later) return { id: later, blockNumber: 9, receipt: { result: 'SUCCESS' }, log: [transferLog(TOKEN, A, B)] };
+        return told === null && stage === 'sent' ? {} : { id: TX_ID, blockNumber: 7, receipt: { result: stage === 'sent' ? told : 'SUCCESS' }, log: [] };
+      },
+      '/wallet/gettransactionbyid': () => (told === null && stage === 'sent' ? {} : { txID: TX_ID, raw_data: { contract: [transferTo] }, ret: [{ contractRet: told ?? 'SUCCESS' }] }),
+      '/walletsolidity/gettransactioninfobyid': () => (stage === 'final' ? { id: TX_ID, blockNumber: 7, ...finalReceipt } : {}),
+      '/walletsolidity/gettransactionbyid': () => {
+        if (stage === 'final-body') giveUp.abort();
+        return stage === 'sent' ? {} : { txID: TX_ID, raw_data: { contract: [transferTo] }, ret: [{ contractRet: 'SUCCESS' }] };
+      },
+    });
+    const cap = capabilityWith(wallet);
+    const send = () => cap.send({ to: B, amount: '1', token_type: 'TRC20', contract_address: TOKEN });
+    await assert.rejects(send(), /The outcome is unknown|contract call failed/);
+    stage = 'final-body';
+    // waits for the final receipt (given up here), and sends nothing
+    await assert.rejects(runWithRequestSignal(giveUp.signal, send), /is in final block, but its final receipt cannot be read yet: what it did is not known/);
+    assert.match((await cap.getTransaction(TX_ID)).note, /in a final block, but its final receipt cannot be read yet: what it moved is not known/);
+    stage = 'final';
+    if (expected) {
+      await assert.rejects(send(), expected);
+      assert.equal(wallet.signed.length, 1);
+    }
+    await send();
+    assert.equal(wallet.signed.length, 2);
+  }
+});
+
+test('chain_get_tx tells what a transfer moved by its final receipt alone, and its outcome by the final record, whatever else fails', async () => {
+  const body = (ret) => ({ txID: TX_ID, raw_data: { contract: [{ type: 'TriggerSmartContract', parameter: { value: { owner_address: addressToHex(A), contract_address: addressToHex(TOKEN), data: 'a9059cbb' + addressToHex(B).slice(2).padStart(64, '0') + (100).toString(16).padStart(64, '0') } } }] }, ret: [{ contractRet: ret }] });
+  const receipt = (log, result = 'SUCCESS') => ({ id: TX_ID, blockNumber: 72849596, receipt: { result }, log });
+  const down = new Error('503: read service unavailable');
+  for (const [records, expected] of [
+    // the final record has no receipt yet; that of the latest blocks, one that moved nothing: what it moved is not known
+    [{ finalTx: body('SUCCESS'), liveTx: body('SUCCESS'), liveInfo: receipt([]) }, { final: true, result: 'SUCCESS', received: undefined, note: /final receipt cannot be read yet: what it moved is not known/ }],
+    // …nor the transaction: told by the final receipt, with the body of the latest blocks
+    [{ finalInfo: receipt([transferLog(TOKEN, A, B, 100n)]), liveTx: body('REVERT'), liveInfo: receipt([], 'REVERT') }, { final: true, result: 'SUCCESS', received: '100', block: 72849596 }],
+    // its final body cannot be read: the final receipt still tells it, not a failure the latest blocks tell
+    [{ finalTx: down, finalInfo: receipt([transferLog(TOKEN, A, B, 100n)]), liveTx: body('REVERT'), liveInfo: receipt([], 'REVERT') }, { final: true, result: 'SUCCESS', received: '100', block: 72849596 }],
+    // the record of the latest blocks fails
+    [{ finalTx: body('SUCCESS'), finalInfo: receipt([transferLog(TOKEN, A, B, 100n)]), liveTx: down, liveInfo: down }, { final: true, result: 'SUCCESS', received: '100', block: 72849596 }],
+    // …or a final lookup answers with an error of its own (HTTP 200): the other one still tells it
+    [{ finalTx: { Error: 'busy' }, finalInfo: receipt([transferLog(TOKEN, A, B, 100n)]), liveTx: body('SUCCESS'), liveInfo: receipt([]) }, { final: true, result: 'SUCCESS', received: '100', block: 72849596 }],
+    // the final record fails: what the latest blocks tell, said to be no more than that
+    [{ finalTx: down, finalInfo: down, liveTx: body('SUCCESS'), liveInfo: receipt([transferLog(TOKEN, A, B, 100n)]) }, { final: false, result: 'SUCCESS', received: '100', note: /record of final blocks could not be read/ }],
+  ]) {
+    const answer = (record) => () => { if (record instanceof Error) throw record; return record ?? {}; };
+    stubFetch({
+      '/wallet/gettransactionbyid': answer(records.liveTx),
+      '/wallet/gettransactioninfobyid': answer(records.liveInfo),
+      '/walletsolidity/gettransactionbyid': answer(records.finalTx),
+      '/walletsolidity/gettransactioninfobyid': answer(records.finalInfo),
+    });
+    const tx = await capabilityWith().getTransaction(TX_ID);
+    assert.equal(tx.final, expected.final);
+    assert.equal(tx.result, expected.result);
+    assert.equal(tx.token_transfer.received, expected.received);
+    if (expected.block) assert.equal(tx.block_number, expected.block);
+    if (expected.note) assert.match(tx.note, expected.note);
+    else assert.equal(tx.note, undefined);
+  }
+});
+
+test('a transfer of TRX in a final block whose record has no receipt for it is judged by the final block alone, and not waited for', async () => {
+  let broadcastFails = true;
+  const wallet = fakeWallet();
+  stubFetch({
+    '/wallet/createtransaction': () => ({ txID: TX_ID, raw_data: { contract: [], expiration: 1000 } }),
+    broadcasttransaction: () => {
+      if (broadcastFails) throw new Error('socket hang up');
+      return { result: true, txid: TX_ID };
+    },
+    '/wallet/gettransactionbyid': () => ({}),
+    // (the record of the latest blocks fails meanwhile: it is not needed)
+    '/wallet/gettransactioninfobyid': () => { if (!broadcastFails) throw new Error('503: service unavailable'); return {}; },
+    // (…and so does the final receipt lookup: the final body tells it)
+    '/walletsolidity/gettransactioninfobyid': () => { if (!broadcastFails) throw new Error('503: service unavailable'); return {}; },
+    '/walletsolidity/gettransactionbyid': () => (broadcastFails ? {} : { txID: TX_ID, ret: [{ contractRet: 'SUCCESS' }] }),
+  });
+  const cap = capabilityWith(wallet);
+  await assert.rejects(cap.send({ to: B, amount: '1' }), /The outcome is unknown/);
+  broadcastFails = false;
+  await assert.rejects(cap.send({ to: B, amount: '1' }), /is on-chain in a final block\. .*already happened/);
+  await cap.send({ to: B, amount: '1' });
+  assert.equal(wallet.signed.length, 2);
+});
+
+test('a transfer the node took in counts as in a block once the record of final blocks holds it, though that of the latest blocks fails', async () => {
+  let first = true;
+  const wallet = fakeWallet();
+  stubFetch({
+    // (one that has not expired: it is not forgotten as such)
+    '/wallet/createtransaction': () => ({ txID: first ? TX_ID : txIdOf('0a02cdcd'), raw_data: { contract: [], expiration: Date.now() + 60_000 } }),
+    ...accepted,
+    '/wallet/gettransactionbyid': () => { throw new Error('503: read service unavailable'); },
+    '/wallet/gettransactioninfobyid': () => { throw new Error('503: read service unavailable'); },
+    '/walletsolidity/gettransactionbyid': (body) => ({ txID: body.value }),
+  });
+  const cap = capabilityWith(wallet);
+  await cap.send({ to: B, amount: '1' });
+  first = false;
+  const started = Date.now();
+  await cap.send({ to: B, amount: '2' });
+  assert.ok(Date.now() - started < 2000);
+  assert.equal(wallet.signed.length, 2);
+});
+

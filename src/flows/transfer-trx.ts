@@ -22,6 +22,17 @@ const waitForBroadcast = {
 };
 
 /**
+ * A script that waits for something to click goes on waiting in the page
+ * after its client cancelled the call, and would click it later: the server
+ * gives each such script a name of its own (__TLMCP_CALL__, see tl_evaluate
+ * in index.ts) and lists in the page those whose call was cancelled
+ * (window.__tlmcpCancelled): a script stops looking once its own is listed.
+ */
+export const CALL_NAME = '__TLMCP_CALL__';
+const CANCELS = `const call = '${CALL_NAME}';`;
+const STOP_IF_CANCELLED = "if ((window.__tlmcpCancelled || []).includes(call)) return reject(new Error('Cancelled by the client: nothing was selected or sent'));";
+
+/**
  * A TronLink button that takes clicks: its Button has the class is-valid (it
  * has no disabled attribute; not valid, it ignores clicks). The button's own
  * class is a hash in a release build, and "…Button-m__customButton" in a
@@ -302,7 +313,8 @@ export const transferTokenFlow: FlowRecipe = {
         // shows a symbol once TronLink has read its asset list
         script:
           'if (window.__tlmcpTransfer) delete window.__tlmcpTransfer.token; ' +
-          'new Promise((resolve, reject) => { const started = Date.now(); const look = () => { ' +
+          `new Promise((resolve, reject) => { const started = Date.now(); ${CANCELS} const look = () => { ` +
+          `${STOP_IF_CANCELLED} ` +
           "const el = Array.from(document.querySelectorAll('p')).find(p => !p.closest('#tokenSelect') && p.children.length === 2 && " +
           "p.children[0].textContent.trim() && /^\\(.*\\)$/s.test(p.children[1].textContent.trim()) && [p.previousElementSibling, p.parentElement?.previousElementSibling].some(e => e?.querySelector('img'))); " +
           "if (el) { el.click(); return resolve('opened the token list'); } " +
@@ -332,7 +344,8 @@ export const transferTokenFlow: FlowRecipe = {
         // are kept for the check before signing
         script:
           "const KEEP = ' (the form keeps the token it showed — do not continue). Send it with tl_chain_send and its contract_address'; " +
-          'new Promise((resolve, reject) => { const started = Date.now(); let seen = 0, since = 0; const look = () => { try { ' +
+          `new Promise((resolve, reject) => { const started = Date.now(); let seen = 0, since = 0; ${CANCELS} const look = () => { try { ` +
+          `${STOP_IF_CANCELLED} ` +
           "const list = document.querySelector('#tokenSelect'); const name = (list?.querySelector('input')?.value || '').trim(); " +
           "if (!name) return reject(new Error('The token list has no search text: nothing was selected or sent' + KEEP)); " +
           "const titles = list.querySelector('.ant-skeleton') ? [] : Array.from(list.querySelectorAll('span')).filter(s => s.children.length === 2 && " +

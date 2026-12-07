@@ -356,3 +356,53 @@ function base58Decode(str: string): Uint8Array {
   result.set(output.slice(startIndex), leadingOnes);
   return result;
 }
+
+/** The id of a transaction as a block lists it: the hash of its raw data (none if that is missing). */
+export function blockTransactionId(tx: any): string | undefined {
+  const rawHex = tx?.raw_data_hex;
+  return typeof rawHex === 'string' && /^([0-9a-fA-F]{2})+$/.test(rawHex) ? bytesToHex(sha256(hexToBytes(rawHex))) : undefined;
+}
+
+/** java-tron's Transaction.Result.contractResult, by name. */
+const CONTRACT_RESULTS = ['DEFAULT', 'SUCCESS', 'REVERT', 'BAD_JUMP_DESTINATION', 'OUT_OF_MEMORY', 'PRECOMPILED_CONTRACT', 'STACK_TOO_SMALL',
+  'STACK_TOO_LARGE', 'ILLEGAL_OPERATION', 'STACK_OVERFLOW', 'OUT_OF_ENERGY', 'OUT_OF_TIME', 'JVM_STACK_OVER_FLOW', 'UNKNOWN', 'TRANSFER_FAILED', 'INVALID_CODE'];
+
+function lengthDelimited(field: number, data: Uint8Array): number[] {
+  return [...encodeVarint(BigInt((field << 3) | 2)), ...encodeVarint(BigInt(data.length)), ...data];
+}
+
+/**
+ * The root a block header names (txTrieRoot) for the transactions a node
+ * listed in it: the Merkle tree of the hashes of the whole transactions
+ * (raw data = 1, signatures = 2, results = 5), a node without a sibling
+ * taken up as it is. A block a node lists with transactions left out does
+ * not match its header. Undefined for a transaction whose result carries
+ * more than this knows how to write back (then completeness is not known).
+ */
+export function transactionsRoot(transactions: any[]): string | undefined {
+  if (transactions.length === 0) return '0'.repeat(64);
+  let level: Uint8Array[] = [];
+  for (const tx of transactions) {
+    if (typeof tx?.raw_data_hex !== 'string' || !/^([0-9a-fA-F]{2})*$/.test(tx.raw_data_hex)) return undefined;
+    const bytes = [...lengthDelimited(1, hexToBytes(tx.raw_data_hex))];
+    for (const signature of tx.signature ?? []) {
+      if (typeof signature !== 'string' || !/^([0-9a-fA-F]{2})*$/.test(signature)) return undefined;
+      bytes.push(...lengthDelimited(2, hexToBytes(signature)));
+    }
+    for (const result of tx.ret ?? []) {
+      if (Object.keys(result ?? {}).some((key) => key !== 'contractRet')) return undefined;
+      const code = result.contractRet === undefined ? 0 : CONTRACT_RESULTS.indexOf(result.contractRet);
+      if (code < 0) return undefined;
+      bytes.push(...lengthDelimited(5, new Uint8Array(code ? [3 << 3, ...encodeVarint(BigInt(code))] : [])));
+    }
+    level.push(sha256(new Uint8Array(bytes)));
+  }
+  while (level.length > 1) {
+    const next: Uint8Array[] = [];
+    for (let i = 0; i < level.length; i += 2) {
+      next.push(i + 1 < level.length ? sha256(new Uint8Array([...level[i], ...level[i + 1]])) : level[i]);
+    }
+    level = next;
+  }
+  return bytesToHex(level[0]);
+}

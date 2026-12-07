@@ -105,6 +105,19 @@ test('flow enable_test_networks: a switch that is already on is left on, one tha
   let now = 0;
   const run = () => new Function('document', 'Date', `return eval(${JSON.stringify(script)})`)(stuck.document, { now: () => (now += 1000) });
   await assert.rejects(run(), /The Show Test Networks switch did not turn on/);
+  // The switch is waited for by a step of its own, which a cancel stops: the
+  // script does not go on looking for one to click (after the client gave up)
+  const steps = builtinFlows.find((flow) => flow.id === 'enable_test_networks').steps;
+  assert.deepEqual(steps.at(-2).input, { selector: 'text="Show Test Networks"', state: 'visible', timeout: 10000 });
+  const late = pageWithSwitch(false);
+  const elements = late.document.querySelectorAll();
+  let shown = false;
+  late.document.querySelectorAll = () => (shown ? elements : []);
+  const attempt = new Function('document', `return eval(${JSON.stringify(script)})`)(late.document);
+  shown = true; // drawn a moment after the script started
+  await assert.rejects(attempt, /switch was not found/);
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  assert.equal(late.isOn(), false);
 });
 
 test('the transfer flows end with a step that fails unless the wallet shows the transfer as broadcast — saying it may have been sent', async () => {
@@ -227,6 +240,24 @@ test('flow transfer_token: only the one TRC20 entry of that symbol or name is se
       assert.equal(await page.evaluate(() => window.opened), true, symbol);
       // what an earlier run selected is not taken for this one
       assert.deepEqual(await page.evaluate(() => window.__tlmcpTransfer), { to: 'TRecipient' }, symbol);
+    }
+    // A client that cancelled while the script waited (the server names each script, and lists in the
+    // page those cancelled): what shows later is not clicked — by that script; another goes on
+    const drawnLater = '<div class="tokenInput"><div class="inputBox" onclick="window.opened = true"><div><div><img src="data:,"></div>' +
+      '<p class="tokenName"><span class="abbr">TRX</span><span class="completeName">(TRX)</span></p></div></div></div>';
+    const named = (call) => open.replaceAll('__TLMCP_CALL__', call);
+    const runScript = (script) => page.evaluate(script).then((result) => result, (error) => error.message);
+    for (const [cancelled, beside] of [[true, false], [false, false], [true, true]]) {
+      await page.setContent('<div id="root"></div>');
+      await page.evaluate(() => { window.opened = false; window.__tlmcpCancelled = []; });
+      const waiting = runScript(named('mine'));
+      const other = beside ? runScript(named('other')) : undefined;
+      await page.waitForTimeout(300);
+      if (cancelled) await page.evaluate(() => { window.__tlmcpCancelled.push('mine'); });
+      await page.evaluate((html) => { document.querySelector('#root').innerHTML = html; }, drawnLater);
+      assert.match(await waiting, cancelled ? /Cancelled by the client: nothing was selected or sent/ : /opened the token list/);
+      if (other) assert.match(await other, /opened the token list/);
+      assert.equal(await page.evaluate(() => window.opened === true), !cancelled || beside);
     }
   } finally {
     await browser.close();
@@ -411,8 +442,14 @@ test('flow switch_network: the name is not run as code, and the switch is checke
   // Back on the home page — also where the list's back arrow leads, with no
   // switch — the list is opened again, and the network in use must be the one asked for
   const rest = steps.slice(steps.indexOf(home) + 1);
-  assert.deepEqual(rest.map((step) => step.tool), ['evaluate', 'evaluate', 'wait_for', 'navigate']);
+  // (the selector is waited for by a step of its own, which a cancel stops: the script clicks at once or not at all)
+  assert.deepEqual(rest.map((step) => step.tool), ['wait_for', 'evaluate', 'evaluate', 'wait_for', 'navigate']);
+  const [awaited, opener] = rest.splice(0, 2);
+  rest.unshift(opener);
+  assert.equal(awaited.input.state, 'attached');
+  assert.match(awaited.input.selector, /sRlc9DB6WxWEc__c2Yag/);
   assert.match(rest[0].input.script, /sRlc9DB6WxWEc__c2Yag/);
+  assert.doesNotMatch(rest[0].input.script, /setTimeout/);
   const { chromium } = await import('playwright');
   let browser;
   try {
@@ -437,6 +474,25 @@ test('flow switch_network: the name is not run as code, and the switch is checke
     assert.equal(await page.evaluate(rest[1].input.script), 'TronLink is on TRON Nile Testnet');
     await page.waitForSelector(check.selector, { state: check.state, timeout: check.timeout });
     assert.match(rest[0].input.script, /NetworkBadge-m__networkBadge/);
+    // the selector: clicked when it is there, in either build; not waited for when it is not
+    for (const badge of ['sRlc9DB6WxWEc__c2Yag', 'src-popup-components-NetworkBadge-NetworkBadge-m__networkBadge']) {
+      await page.setContent(`<div class="${badge}" onclick="window.opened = true"></div>`);
+      await page.waitForSelector(awaited.input.selector, { state: awaited.input.state, timeout: 2000 });
+      assert.equal(await page.evaluate(rest[0].input.script), 'clicked network selector');
+      assert.equal(await page.evaluate(() => window.opened), true);
+    }
+    await page.setContent('<div id="root"></div>');
+    await assert.rejects(page.evaluate(rest[0].input.script), /network selector not found/);
+    // …and the "Networks" option of the settings page alike
+    const [awaitedOption, option] = builtinFlows.find((flow) => flow.id === 'enable_test_networks').steps.slice(1, 3);
+    assert.deepEqual([awaitedOption.tool, awaitedOption.input.state, option.tool], ['wait_for', 'attached', 'evaluate']);
+    assert.doesNotMatch(option.input.script, /setTimeout/);
+    await page.setContent('<div><p>Networks and more</p><div onclick="window.opened = true"><span>Networks</span></div></div>');
+    await page.waitForSelector(awaitedOption.input.selector, { state: awaitedOption.input.state, timeout: 2000 });
+    assert.equal(await page.evaluate(option.input.script), 'clicked');
+    assert.equal(await page.evaluate(() => window.opened), true);
+    await page.setContent('<div id="root"></div>');
+    await assert.rejects(page.evaluate(option.input.script), /Networks option not found/);
     // still on mainnet: the step fails
     await page.setContent(list('TRON Mainnet (TronGrid)'));
     assert.equal(await page.evaluate(rest[1].input.script), 'TronLink is on TRON Mainnet (TronGrid)');

@@ -1,7 +1,7 @@
-import { addressToHex, hexToAddress, assertRawTransfer, assertTransactionId, assertTronAddress, base58CheckDecode, extendTransactionExpiration } from './tron-crypto.js';
+import { addressToHex, hexToAddress, assertRawTransfer, assertTransactionId, assertTronAddress, base58CheckDecode, blockTransactionId, extendTransactionExpiration, transactionsRoot } from './tron-crypto.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
-import { isRequestCancelled, onRequestCancelled, type Wallet } from '../wallet.js';
+import { isRequestCancelled, keptForRequest, oldestRequestRunning, onRequestAnswered, onRequestCancelled, onRequestRead, requestOrder, requestsMade, type Wallet } from '../wallet.js';
 import { fetchWithTimeout } from './http.js';
 import type {
   OnChainCapability,
@@ -153,8 +153,8 @@ async function fetchRouterAPI(
   }
 
   const data = (await response.json()) as RouterAPIResponse;
-  if (data.code !== 0) {
-    throw new Error(`The SunSwap quote service (${url.host}) reported an error: ${data.message}`);
+  if (data?.code !== 0) {
+    throw new Error(`The SunSwap quote service (${url.host}) reported an error: ${data?.message ?? 'its answer is no quote'}`);
   }
   return data;
 }
@@ -233,8 +233,10 @@ function minAmountOut(expectedOutRaw: string, slippagePercent: number): bigint {
     );
   }
   const expectedOut = BigInt(expectedOutRaw);
-  // Rounded down (past what a decimal fraction loses as a binary number): never looser than asked
-  const tolerance = BigInt(Math.floor(slippagePercent * SLIPPAGE_UNITS_PER_PERCENT + 1e-6));
+  // Read off the number as it is written (0.015, not the binary fraction just
+  // under it), what is finer than the unit cut off: never looser than asked
+  const [whole, fraction = ''] = String(slippagePercent).split('.');
+  const tolerance = BigInt(whole) * BigInt(SLIPPAGE_UNITS_PER_PERCENT) + BigInt(fraction.slice(0, 6).padEnd(6, '0'));
   return expectedOut - (expectedOut * tolerance) / BigInt(100 * SLIPPAGE_UNITS_PER_PERCENT);
 }
 
@@ -275,6 +277,17 @@ const BROADCAST_LOOKUP_ATTEMPTS = 3;
 /** How long to wait for a contract call's execution result after broadcasting (attempts × interval). */
 const EXECUTION_LOOKUP_ATTEMPTS = 10;
 
+/**
+ * How long the next transaction waits for the block of an earlier one to be
+ * final (it takes about a minute from when it lands), lookups included:
+ * within the minute an MCP client waits for an answer by default.
+ */
+const FINALITY_WAIT_MS = 36 * 1000;
+
+/** A block every 3 seconds; and a day of them, more than the slots left without one could ever add up to. */
+const BLOCK_INTERVAL_MS = 3000;
+const BLOCKS_PER_DAY = 28_800;
+
 /** Marks a fingerprint of chain_get_history's own, which carries the cursors of both of its lists. */
 const HISTORY_CURSOR = 'tl1:';
 
@@ -292,11 +305,38 @@ const sunTold = (sun: bigint): number => (sun <= BigInt(Number.MAX_SAFE_INTEGER)
 /** An amount of SUN in TRX, exactly. */
 const sunToTrx = (sun: bigint): string => `${sun / BigInt(SUN_PER_TRX)}.${String(sun % BigInt(SUN_PER_TRX)).padStart(6, '0')}`.replace(/\.?0+$/, '');
 
+/** An account's TRX balance in SUN, as a node gives it (none for an account without TRX). */
+function sunBalanceOf(account: any): bigint {
+  const balance = account?.balance ?? 0;
+  if (!/^\d+$/.test(String(balance))) throw new Error(`The node answered with a balance that is no amount (${JSON.stringify(balance)}): nothing was done.`);
+  return BigInt(balance);
+}
+
 /** Whether a node's answer names this transaction (hex, in either case). */
 const sameId = (id: unknown, txId: string) => typeof id === 'string' && id.toLowerCase() === txId.toLowerCase();
 
 /** A broadcast whose outcome is not known yet: the transaction may still land. */
 export class OutcomeUnknownError extends Error {}
+
+/** A transaction the node refused, or whose contract call failed in its block. */
+class DidNotHappenError extends Error {}
+
+/** A contract call that failed in a block not final yet: it may still land again, and succeed. */
+class FailedInBlockError extends DidNotHappenError {}
+
+/**
+ * A transaction sent whose outcome is not final yet. `told`: what its reply
+ * told of it, from a block not final yet (none, if the reply told no outcome).
+ */
+type Unsettled = {
+  expiration: number;
+  approval: boolean;
+  contract: boolean;
+  transfer?: ExpectedTransfer;
+  /** The block it was made on (raw_data's ref_block_bytes and ref_block_hash): it can only be in a block after that one. */
+  ref?: { bytes: string; hash: string };
+  told?: { failed: boolean; moved?: bigint };
+};
 
 /**
  * An error message without the "Failed to …: " a core tool handler puts in
@@ -340,12 +380,22 @@ interface ExpectedTransfer {
  * the call then succeeds and nothing moves — or keep part of it as a fee. Its
  * return value does not tell: USDT returns false on success.
  */
+/**
+ * The events a receipt records. An entry that is not one (null, a list of
+ * topics that is not a list) is left out: it tells of no transfer, and must
+ * not stop the rest from being read — a transfer told as failed is paid again.
+ */
+function eventsOf(info: any): NonNullable<BroadcastOutcome['logs']> {
+  return (Array.isArray(info?.log) ? info.log : []).filter((log: any) =>
+    !!log && typeof log === 'object' && typeof log.address === 'string' && Array.isArray(log.topics) && log.topics.every((topic: unknown) => typeof topic === 'string'));
+}
+
 function tokensMoved(logs: BroadcastOutcome['logs'], { token, from, to }: ExpectedTransfer): bigint {
   const [sender, recipient] = [to20ByteHex(from), to20ByteHex(to)];
   /** The token's Transfer events between two accounts, added up (one left out: from, or to, anyone). */
   const moved = (source: string | undefined, receiver?: string) => (logs ?? [])
     .filter((log) =>
-      log.address?.toLowerCase() === to20ByteHex(token) &&
+      log.address?.slice(-40).toLowerCase() === to20ByteHex(token) &&
       log.topics?.[0]?.toLowerCase() === TRANSFER_EVENT &&
       (source === undefined || log.topics[1]?.slice(-40).toLowerCase() === source) &&
       (receiver === undefined || log.topics[2]?.slice(-40).toLowerCase() === receiver) &&
@@ -361,10 +411,27 @@ function tokensMoved(logs: BroadcastOutcome['logs'], { token, from, to }: Expect
   return received > takenBack ? received - takenBack : 0n;
 }
 
-/** Said of a confirmed transfer whose token recorded no tokens moving to the recipient. */
-function noTransferMessage(txId: string, to: string): string {
-  return `Transaction ${txId} was confirmed, but the token recorded no transfer to ${to}: it may have refused it ` +
-    'without failing the call. Check the balances before sending again.';
+/**
+ * The codes java-tron answers a broadcast with when it did not take the
+ * transaction in (DUP_TRANSACTION_ERROR, NOT_ENOUGH_EFFECTIVE_CONNECTION and
+ * OTHER_ERROR are not among them: see `broadcast`).
+ */
+const NOT_TAKEN_IN = new Set([
+  'SIGERROR', 'CONTRACT_VALIDATE_ERROR', 'CONTRACT_EXE_ERROR', 'BANDWITH_ERROR', 'TAPOS_ERROR',
+  'TOO_BIG_TRANSACTION_ERROR', 'TRANSACTION_EXPIRATION_ERROR', 'SERVER_BUSY', 'NO_CONNECTION',
+]);
+
+/** A lookup's answer that says it knows no such transaction: java-tron answers {} — anything else is no answer. */
+function knowsNone(answer: unknown): boolean {
+  return !!answer && typeof answer === 'object' && !Array.isArray(answer) && Object.keys(answer).length === 0;
+}
+
+/**
+ * A contract call's outcome as a record tells it, undefined while it tells
+ * none: DEFAULT is java-tron's value before the call has run, no failure.
+ */
+function callOutcome(value: unknown): string | undefined {
+  return value && value !== 'DEFAULT' ? String(value) : undefined;
 }
 
 /** Contract calls can fail during execution even after the node accepted them. */
@@ -411,10 +478,11 @@ function describeExecutionFailure(info: any): string {
 /**
  * The return value of a constant call, or undefined if the call failed. A
  * reverted call still answers `result: true` (with a message), its data being
- * the revert reason — only `transaction.ret` tells the two apart.
+ * the revert reason — read as a value, an allowance or a number of decimals
+ * beyond any (see `constantFailure` for how a node tells the two apart).
  */
 function constantValue(response: any): string | undefined {
-  if (response?.result?.result !== true || response?.transaction?.ret?.[0]?.ret === 'FAILED') return undefined;
+  if (response?.result?.result !== true || constantFailure(response) !== undefined) return undefined;
   const value = response.constant_result?.[0];
   return typeof value === 'string' && /^[0-9a-fA-F]+$/.test(value) ? value : undefined;
 }
@@ -608,6 +676,15 @@ function uint256Hex(value: bigint | number | string): string {
  * Get the 20-byte (hex) address without TRON's 0x41 prefix.
  * Accepts either base58 or hex (with or without 41 prefix).
  */
+/** Whether two addresses, base58 or hex, are the same account. */
+function sameAccount(a: unknown, b: unknown): boolean {
+  try {
+    return typeof a === 'string' && typeof b === 'string' && to20ByteHex(a).toLowerCase() === to20ByteHex(b).toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 function to20ByteHex(address: string): string {
   if (address.startsWith('T')) {
     // base58 → decode → strip 0x41 prefix
@@ -630,20 +707,19 @@ export class TronLinkOnChainCapability implements OnChainCapability {
   private swapConstants: SwapNetworkConstants;
   private nodeNetworkCheck: Promise<void> | null = null;
   /** Transactions sent whose outcome was not known yet, by txID, with their expiration (ms). */
-  private unsettled = new Map<string, { expiration: number; approval: boolean; transfer?: ExpectedTransfer }>();
+  private unsettled = new Map<string, Unsettled>();
   /** The transaction the node accepted last that was not seen in a block yet (see `awaitAccepted`). */
   private accepted?: { txId: string; expiration: number };
-  /** The account the client was last told this server acts for (see `accountToActFor`). */
-  private toldAccount?: string;
-  /** The calls that prepare a transaction, counted, and the last switch of account one of them found (see `accountToActFor`). */
-  private calls = 0;
-  private switched?: { from: string; to: string; upTo: number };
+  /**
+   * The accounts answers showed the client, in the order it read them, each
+   * with the requests made by then (see `accountsShownBefore`).
+   */
+  private shown: Array<{ upTo: number; address: string; read: boolean }> = [];
   /** The value-moving call being executed, if any — they run one at a time (see `oneAtATime`). */
   private queue: Promise<unknown> = Promise.resolve();
   /** How many of those calls are running or waiting their turn. */
   private waiting = 0;
-  /** Those calls, counted, and the last refusal given once: the calls made before it are given it too (see `once`). */
-  private turns = 0;
+  /** The last refusal given once: the requests made before its answer are given it too (see `once`). */
   private toldOnce?: { upTo: number; message: string };
   /** Whether a token contract is a TRC721 one, by address (see `isNft`). */
   private nftContracts = new Map<string, boolean>();
@@ -683,6 +759,8 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       // A longer wait than this is not sat out (the call would outlast its client): asked again sooner, it would only fail again
       if (seconds > RATE_LIMIT_MAX_WAIT_S) throw new Error(`${label} → ${resp.status}: ${text || resp.statusText} (the node asks to wait ${seconds} s: try again after that)`);
       await new Promise((resolve) => setTimeout(resolve, seconds * 1000 + 500));
+      // (given up on meanwhile: not asked again for a client that is gone)
+      if (isRequestCancelled()) throw new Error(`${label} → ${resp.status}: ${text || resp.statusText} (cancelled by the client while waiting to ask again)`);
     }
   }
 
@@ -710,10 +788,18 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     if (data === null || typeof data !== 'object') {
       throw new Error(`TronGrid POST ${path} returned no usable answer (${JSON.stringify(data)})`);
     }
-    // A node reports a failed query with HTTP 200 and an "Error" field: read
-    // as an answer, it would pass for "no such transaction" or a zero balance
-    if (path.startsWith('/wallet/get') && 'Error' in data) {
-      throw new Error(`TronGrid POST ${path} failed: ${decodeNodeMessage(data.Error)}`);
+    // A node reports a failed query with HTTP 200 and an "Error" field (a
+    // gateway with {success: false, error}): read as an answer, it would pass
+    // for "no such transaction" or a zero balance. None of these answers a list
+    if (path.startsWith('/wallet/get')) {
+      if ('Error' in data) throw new Error(`TronGrid POST ${path} failed: ${decodeNodeMessage(data.Error)}`);
+      if (Array.isArray(data) || data.success === false || 'error' in data) {
+        throw new Error(`TronGrid POST ${path} returned no usable answer (${JSON.stringify(data).slice(0, 200)})`);
+      }
+      // (a cache that mixes accounts up would show one's balance as another's — and a transfer checked against it)
+      if (path === '/wallet/getaccount' && data.address !== undefined && !sameAccount(data.address, body.address)) {
+        throw new Error(`TronGrid POST ${path} answered for another account (${String(data.address)}) than the one asked for (${String(body.address)}): nothing is told of it. Try again, or another node.`);
+      }
     }
     return data;
   }
@@ -757,7 +843,8 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     }
     // The guard ran before the confirmation, which can take minutes: a transaction
     // whose result its cancelled client never saw may have been put back since
-    const [open] = this.unsettled.keys();
+    // (one told as done does not hold up the next: see assertNoUnsettledTransactions)
+    const [open] = [...this.unsettled].find(([, { told }]) => !told || told.failed) ?? [];
     if (open) {
       throw new Error(
         `Transaction ${open}, sent earlier, was left without a known outcome while this one waited for your confirmation, ` +
@@ -768,27 +855,73 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     // Remembered until its outcome is known and returned: kept while it is
     // still open, or when the cancelled client never sees it
     // (see assertNoUnsettledTransactions).
-    const entry = {
-      expiration: (tx.raw_data as { expiration?: number } | undefined)?.expiration ?? Number.POSITIVE_INFINITY,
+    const raw = tx.raw_data as { expiration?: number; ref_block_bytes?: unknown; ref_block_hash?: unknown } | undefined;
+    const entry: Unsettled = {
+      expiration: raw?.expiration ?? Number.POSITIVE_INFINITY,
       approval,
+      // (only a contract call can fail in a block: a TRX transfer there happened)
+      contract: isContractCall(tx),
       transfer,
+      ...(/^[0-9a-f]{4}$/i.test(String(raw?.ref_block_bytes)) && /^[0-9a-f]{16}$/i.test(String(raw?.ref_block_hash))
+        ? { ref: { bytes: String(raw!.ref_block_bytes), hash: String(raw!.ref_block_hash) } }
+        : {}),
     };
     this.unsettled.set(txId, entry);
     try {
       const outcome = await this.broadcast(tx, signedTx, txId);
+      // A token transfer whose receipt records no tokens moving: refused by the
+      // token, or the node's record of it comes a moment later. Neither a
+      // failure (to be paid again) nor a success (a batch would go on): open
+      if (transfer && outcome.status === 'confirmed' && tokensMoved(outcome.logs, transfer) === 0n) {
+        throw new OutcomeUnknownError(
+          `The outcome is unknown (its receipt records no transfer to ${transfer.to}: the token may have refused it, or the node's record may not be complete yet): ` +
+          `transaction ${txId} is in a block. Check it by txID with chain_get_tx before retrying, to avoid sending twice; the next transaction checks it first.`,
+        );
+      }
       // Taken by the node, in no block yet: the balance still counts what it spends
       if (outcome.status === 'accepted') this.accepted = { txId, expiration: entry.expiration };
       if (outcome.status !== 'pending' && !isRequestCancelled()) {
-        this.unsettled.delete(txId);
+        // Its outcome comes from a block not final yet — or from none yet, for one
+        // the node took: that block may still be dropped, and the call run again
+        // or the transaction expire. Kept until it is final, with what its reply
+        // tells (a swap's approval is judged by the allowance)
+        if (!approval) {
+          this.unsettled.set(txId, { ...entry, told: { failed: false, moved: transfer && tokensMoved(outcome.logs, transfer) } });
+        } else {
+          this.unsettled.delete(txId);
+        }
         // Cancelled before the result reaches the client (e.g. at a later
         // step of run_steps), the client never sees it either
         onRequestCancelled(() => this.unsettled.set(txId, entry));
       }
       return outcome;
     } catch (err) {
+      if (err instanceof FailedInBlockError && !approval) {
+        if (!isRequestCancelled()) this.unsettled.set(txId, { ...entry, told: { failed: true } });
+        onRequestCancelled(() => this.unsettled.set(txId, entry));
+        throw new OutcomeUnknownError(
+          `${err.message} That block is not final yet, so this may still change: do not send it again yet. The next transaction ` +
+          'checks it first, once it is final (about a minute after it landed), and tells its outcome if it changed; chain_get_tx tells it too.',
+        );
+      }
+      // A swap's approval that failed in a block not final yet: nothing to retry
+      // by hand, but the reply says no more than it knows
+      if (err instanceof FailedInBlockError) {
+        this.unsettled.delete(txId);
+        throw new DidNotHappenError(`${err.message} That block is not final yet: should the approval go through after all, it allows ` +
+          'this swap\'s amount only, and a retried swap finds it there.');
+      }
       // Rejected by the node, or failed on-chain: it did not happen
-      if (!(err instanceof OutcomeUnknownError)) this.unsettled.delete(txId);
-      throw err;
+      if (err instanceof DidNotHappenError) {
+        this.unsettled.delete(txId);
+        throw err;
+      }
+      if (err instanceof OutcomeUnknownError) throw err;
+      // Anything else went wrong once it was sent: what the node did is not known
+      throw new OutcomeUnknownError(
+        `The outcome is unknown (its result could not be read: ${err instanceof Error ? err.message : String(err)}): transaction ${txId} was sent. ` +
+        'Check it by txID before retrying, to avoid sending twice.',
+      );
     }
   }
 
@@ -816,11 +949,12 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       return this.withExecutionResult(tx, txId);
     }
 
-    // A rejection names its reason (`code`, or `Error`). An answer without one —
-    // an empty body from a gateway, say — tells nothing about what the node did
-    // with the transaction. Neither does a duplicate: the node already holds it,
-    // so give it time to land — and if it doesn't, the outcome is still open.
-    const rejected = typeof result.code === 'string' || result.Error !== undefined;
+    // A rejection names its reason: one of java-tron's codes for a transaction
+    // it did not take in. Any other answer — an empty body, a gateway's own code
+    // or "Error" (an upstream that timed out) — tells nothing about what the node
+    // did with the transaction. Neither does a duplicate: the node already holds
+    // it, so give it time to land — and if it doesn't, the outcome is still open.
+    const rejected = NOT_TAKEN_IN.has(result.code);
     const duplicate = result.code === 'DUP_TRANSACTION_ERROR';
     // java-tron answers these two also after it has taken the transaction in
     // (it could not pass it on to enough peers; something failed afterwards):
@@ -837,12 +971,15 @@ export class TronLinkOnChainCapability implements OnChainCapability {
         `the node answered ${result.code}${result.message ? ` (${decodeNodeMessage(result.message)})` : ''}, which it also does after taking the transaction in`));
     }
     if (!rejected) {
-      throw new OutcomeUnknownError(this.unknownOutcomeMessage(tx, txId, 'the node\'s answer to the broadcast could not be read'));
+      const said = result.code ?? result.Error;
+      throw new OutcomeUnknownError(this.unknownOutcomeMessage(tx, txId, said === undefined
+        ? 'the node\'s answer to the broadcast could not be read'
+        : `the answer to the broadcast (${decodeNodeMessage(String(said))}${result.message ? `: ${decodeNodeMessage(result.message)}` : ''}) is not one of a node that refused it`));
     }
 
     // Decode hex error messages from TronGrid
-    const errorMsg = decodeNodeMessage(result.message || result.Error || 'Broadcast failed');
-    throw new Error(`${String(errorMsg)} (transaction ${txId} was not broadcast)`);
+    const errorMsg = decodeNodeMessage(result.message || result.code);
+    throw new DidNotHappenError(`${String(errorMsg)} (transaction ${txId} was not broadcast)`);
   }
 
   /**
@@ -862,21 +999,39 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       }
       // (a receipt of another transaction is no answer about this one)
       if (sameId(info?.id, txId)) {
-        const receipt = info.receipt?.result;
-        if (info.result === 'FAILED' || (receipt && receipt !== 'SUCCESS')) {
-          throw new Error(
+        // (an outcome that could not be read is not a success: looked for again)
+        const known = await this.callFailure(info, txId).then((failure) => ({ failure }), () => undefined);
+        if (known?.failure) {
+          throw new FailedInBlockError(
             `Transaction ${txId} was included in block ${info.blockNumber} but its contract call failed ` +
-            `(${describeExecutionFailure(info)}); the call was reverted and only the fee ` +
+            `(${describeExecutionFailure({ ...info, receipt: { ...info.receipt, result: known.failure } })}); the call was reverted and only the fee ` +
             `(${(info.fee ?? 0) / SUN_PER_TRX} TRX) was charged.`,
           );
         }
-        return { success: true, txId, status: 'confirmed', logs: Array.isArray(info.log) ? info.log : [] };
+        if (known) return { success: true, txId, status: 'confirmed', logs: eventsOf(info) };
       }
       if (attempt < EXECUTION_LOOKUP_ATTEMPTS) {
         await new Promise((resolve) => setTimeout(resolve, BROADCAST_LOOKUP_INTERVAL_MS));
       }
     }
     return { success: true, txId, status: 'pending' };
+  }
+
+  /**
+   * How the contract call of a transaction in a block failed — undefined if
+   * it did not. Judged as chain_get_tx does: by its receipt and by the
+   * transaction itself, a failure in either is one. A receipt that leaves the
+   * outcome out needs the transaction: if that cannot be read, this throws.
+   */
+  private async callFailure(info: any, txId: string, api: 'wallet' | 'walletsolidity' = 'wallet'): Promise<string | undefined> {
+    const receipt = callOutcome(info.receipt?.result);
+    if (receipt && receipt !== 'SUCCESS') return receipt;
+    if (info.result === 'FAILED') return 'FAILED';
+    const seen = await this.tronGridPost(`/${api}/gettransactionbyid`, { value: txId }).catch(() => undefined);
+    const outcome = sameId(seen?.txID, txId) ? callOutcome(seen.ret?.[0]?.contractRet) : undefined;
+    if (outcome && outcome !== 'SUCCESS') return outcome;
+    if (!receipt && !outcome) throw new Error(`the receipt of ${txId} leaves out whether its contract call succeeded, and the transaction could not be read to know`);
+    return undefined;
   }
 
   /**
@@ -902,8 +1057,12 @@ export class TronLinkOnChainCapability implements OnChainCapability {
           );
         }
       });
-      // Retry after a lookup failure; a real mismatch simply fails again
-      this.nodeNetworkCheck.catch(() => { this.nodeNetworkCheck = null; });
+      // Asked again for the next transaction (those prepared side by side
+      // share one answer): the address may be made to serve another chain
+      // while this server runs, and a lookup that failed is to be retried
+      const check = this.nodeNetworkCheck;
+      const done = () => { if (this.nodeNetworkCheck === check) this.nodeNetworkCheck = null; };
+      check.then(done, done);
     }
     return this.nodeNetworkCheck;
   }
@@ -964,15 +1123,15 @@ export class TronLinkOnChainCapability implements OnChainCapability {
   // ── 1. getAddress ───────────────────────────────────────
 
   async getAddress(): Promise<{ address: string; addressHex: string }> {
-    const address = await this.selectedAccount();
-    return { address, addressHex: addressToHex(address) };
+    return this.readSelected(async (address) => ({ address, addressHex: addressToHex(address) }));
   }
 
   // ── 2. getAccount ───────────────────────────────────────
 
   async getAccount(address?: string): Promise<ChainAccountInfo> {
     if (address !== undefined) assertTronAddress('address', address);
-    const addr = address || (await this.selectedAccount());
+    if (!address) return this.readSelected((selected) => this.getAccount(selected));
+    const addr = address;
 
     const [account, resources] = await Promise.all([
       this.tronGridPost('/wallet/getaccount', { address: addr, visible: true }, { exactNumbers: true }),
@@ -982,7 +1141,7 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     // Empty response means unactivated account
     const isActivated = !!(account && account.address);
     // (above 2^53 SUN — some 9 billion TRX — a JSON number loses its last digits: kept as they were written)
-    const exactSun = BigInt(account.balance ?? 0);
+    const exactSun = sunBalanceOf(account);
     const balanceSun = sunTold(exactSun);
 
     return {
@@ -1011,16 +1170,23 @@ export class TronLinkOnChainCapability implements OnChainCapability {
 
   async getTokens(address?: string): Promise<ChainTokensInfo> {
     if (address !== undefined) assertTronAddress('address', address);
-    const addr = address || (await this.selectedAccount());
+    if (!address) return this.readSelected((selected) => this.getTokens(selected));
+    const addr = address;
 
     const [v1Data, account] = await Promise.all([
       this.tronGridGet(`/v1/accounts/${addr}`),
       this.tronGridPost('/wallet/getaccount', { address: addr, visible: true }, { exactNumbers: true }),
     ]);
 
+    // (an answer for another account is no answer about this one: getaccount's is checked likewise)
+    const listed = v1Data.data[0];
+    if (listed && !sameAccount(listed.address, addr)) {
+      throw new Error(`TronGrid answered for another account (${String(listed.address)}) than the one asked for (${addr}): its tokens are not told. Try again.`);
+    }
+
     // TRC20 tokens from the v1 API
     const trc20: ChainTokensInfo['trc20'] = [];
-    const trc20Array = v1Data.data[0]?.trc20 ?? [];
+    const trc20Array = listed?.trc20 ?? [];
 
     // Collect all contract addresses and balances first
     const trc20Raw: Array<{ contractAddr: string; balance: string }> = [];
@@ -1034,6 +1200,8 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     // many (airdropped) tokens, and a burst of calls gets rate-limited
     let unknown = 0;
     for (const { contractAddr, balance } of trc20Raw) {
+      // (a client that gave up is not asked for the rest of its tokens: three lookups each)
+      if (isRequestCancelled()) throw new Error('Cancelled by the client');
       const meta = await this.queryTrc20Metadata(contractAddr, addr);
       if (meta.decimals === null) unknown++;
       trc20.push({
@@ -1248,9 +1416,10 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     const transfer = { token: contractAddress, from: owner, to };
     const result = await this.signAndBroadcast(unsignedTx, { transfer });
     const received = result.status === 'confirmed' ? tokensMoved(result.logs, transfer) : amount;
-    if (received === 0n) throw new Error(noTransferMessage(result.txId, to));
-    // A token that keeps a fee moves less to the recipient than was sent
-    const receivedNote = received === amount ? '' : `; the recipient received ${received}`;
+    // A token that keeps a fee moves less to the recipient than was sent (one
+    // that moved none is not told as sent: see `signAndBroadcast`), and a
+    // record not complete yet shows less than moved
+    const receivedNote = received === amount ? '' : `; its receipt records ${received} received so far (check it by txID with chain_get_tx)`;
     return {
       success: result.success,
       tx_id: result.txId,
@@ -1258,30 +1427,52 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       status: result.status,
       message: result.status === 'pending'
         ? `Broadcast a transfer of ${amount} TRC20(${contractAddress}) to ${to}, from account ${owner}${pendingNote(result)}`
-        : `Sent ${amount} TRC20(${contractAddress}) to ${to}, from account ${owner}${receivedNote}`,
+        : `Sent ${amount} TRC20(${contractAddress}) to ${to}, from account ${owner}${receivedNote}. Its block is not final yet ` +
+          '(about a minute): should its outcome change, a later transaction tells it, and so does chain_get_tx',
     };
   }
 
   // ── 5. getTransaction ──────────────────────────────────
 
-  async getTransaction(txId: string): Promise<ChainTransactionInfo & { found: boolean; note?: string; token_transfer?: Record<string, string> }> {
+  async getTransaction(txId: string): Promise<ChainTransactionInfo & { found: boolean; final?: boolean; note?: string; token_transfer?: Record<string, string> }> {
     // The node answers a malformed id like one it has never seen: that must not read as "not on-chain"
     if (!/^[0-9a-fA-F]{64}$/.test(txId)) {
       throw new Error(`Invalid tx_id: ${JSON.stringify(txId)} is not a transaction hash (64 hex characters).`);
     }
-    const [tx, txInfo] = await Promise.all([
-      this.tronGridPost('/wallet/gettransactionbyid', { value: txId }, { exactNumbers: true }),
-      this.tronGridPost('/wallet/gettransactioninfobyid', { value: txId }, { exactNumbers: true }),
+    // Each lookup on its own: one that fails does not take away what another tells
+    const lookUp = (api: 'wallet' | 'walletsolidity', what: 'gettransactionbyid' | 'gettransactioninfobyid') =>
+      this.tronGridPost(`/${api}/${what}`, { value: txId }, { exactNumbers: true }).then((answer) => {
+        // An answer about another transaction is no answer about this one
+        const id = what === 'gettransactionbyid' ? answer?.txID : answer?.id;
+        if (id !== undefined && String(id).toLowerCase() !== txId.toLowerCase()) {
+          throw new Error(`The node answered with another ${what === 'gettransactionbyid' ? 'transaction' : 'transaction info'} (${String(id)}) than the one asked for (${txId}): nothing is told of it. Try again, or another node.`);
+        }
+        // (an error the node answers with HTTP 200, say: no "none" either)
+        if (id === undefined && !knowsNone(answer)) {
+          throw new Error(`The node gave neither ${txId} nor said it has none (${JSON.stringify(answer).slice(0, 100)}): nothing is told of it. Try again, or another node.`);
+        }
+        return answer;
+      }).catch((err: Error) => err);
+    const answers = await Promise.all([
+      lookUp('wallet', 'gettransactionbyid'), lookUp('wallet', 'gettransactioninfobyid'),
+      lookUp('walletsolidity', 'gettransactionbyid'), lookUp('walletsolidity', 'gettransactioninfobyid'),
     ]);
-
-    // An answer about another transaction is no answer about this one
-    for (const [what, id] of [['transaction', tx?.txID], ['transaction info', txInfo?.id]] as const) {
-      if (id !== undefined && String(id).toLowerCase() !== txId.toLowerCase()) {
-        throw new Error(`The node answered with another ${what} (${String(id)}) than the one asked for (${txId}): nothing is told of it. Try again, or another node.`);
+    const [liveTx, liveInfo, finalTx, finalInfo] = answers.map((answer, i) => (answer instanceof Error || !(i % 2 ? answer?.id : answer?.txID) ? undefined : answer));
+    // Told as the record of final blocks has it, once it has it: what the
+    // latest blocks hold may still be dropped, or be read from a node behind
+    // or on another fork. Its raw data is the same wherever read (its id is
+    // the hash of it); what it did is told by the final record alone
+    const isFinal = !!(finalTx || finalInfo);
+    const tx = finalTx ?? liveTx;
+    const txInfo = isFinal ? finalInfo : liveInfo;
+    const ret = isFinal ? finalTx : liveTx;
+    // All lookups answer {} for a transaction that is not on-chain
+    if (!tx && !txInfo) {
+      const failed = answers.find((answer) => answer instanceof Error);
+      if (failed) throw failed;
+      if (!answers.every(knowsNone)) {
+        throw new Error(`The node gave neither ${txId} nor said it has none (${JSON.stringify(answers[0]).slice(0, 100)}, ${JSON.stringify(answers[1]).slice(0, 100)}): nothing is told of it. Try again, or another node.`);
       }
-    }
-    // Both lookups answer {} for a transaction that is not on-chain
-    if (!tx?.txID && !txInfo?.id) {
       return {
         tx_id: txId,
         found: false,
@@ -1291,19 +1482,38 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     }
 
     const contract = tx?.raw_data?.contract?.[0];
-    const tokenTransfer = await this.tokenTransferOf(contract, txInfo);
+    // (a failure, wherever the record tells it: the outcome of the call, its receipt, the result of the whole)
+    const outcomes = [callOutcome(ret?.ret?.[0]?.contractRet), callOutcome(txInfo?.receipt?.result)];
+    const result = outcomes.find((outcome) => outcome && outcome !== 'SUCCESS') ??
+      (txInfo?.result === 'FAILED' ? 'FAILED' : outcomes[0] ?? outcomes[1]);
+    const called = contract?.type === 'TriggerSmartContract';
+    // A contract call whose outcome neither record tells yet has not succeeded (nor failed) as far as is known;
+    // one in a final block whose final receipt cannot be read yet has moved nothing as far as is known
+    const tokenTransfer = !result && called
+      ? { note: 'The outcome of its contract call is not recorded yet: ask again before counting on it or sending it again.' }
+      : await this.tokenTransferOf(contract, txInfo, !result || result === 'SUCCESS', isFinal);
+    if (called && isFinal && !txInfo && result === 'SUCCESS') {
+      const unread = 'It is in a final block, but its final receipt cannot be read yet: what it moved is not known. ' +
+        'Ask again before counting on it or sending it again.';
+      tokenTransfer.note = tokenTransfer.note ? `${tokenTransfer.note} ${unread}` : unread;
+    }
+    const finalUnread = answers.slice(2).some((answer) => answer instanceof Error);
+    const notFinal = finalUnread
+      ? 'The record of final blocks could not be read: what this tells is that of the latest blocks, and may still change.'
+      : 'Its block is not final yet: what this tells may still change.';
     return {
       tx_id: txId,
       found: true,
+      final: isFinal,
       block_number: txInfo?.blockNumber,
       timestamp: txInfo?.blockTimeStamp,
       contract_type: contract?.type,
-      // (a failure, wherever the node tells it: the outcome of the call, its receipt, the result of the whole)
-      result: [tx?.ret?.[0]?.contractRet, txInfo?.receipt?.result].find((outcome) => outcome && outcome !== 'SUCCESS') ??
-        (txInfo?.result === 'FAILED' ? 'FAILED' : tx?.ret?.[0]?.contractRet ?? txInfo?.receipt?.result),
+      result,
       fee: txInfo?.fee,
       ...tokenTransfer,
-      raw: { ...tx, info: txInfo },
+      ...(isFinal ? {} : { note: tokenTransfer.note ? `${tokenTransfer.note} ${notFinal}` : notFinal }),
+      // (what the transaction did as the record told above: a body read from the latest blocks, with what they tell of it left out)
+      raw: { ...tx, ret: ret?.ret, info: txInfo },
     };
   }
 
@@ -1328,6 +1538,10 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       // reverts, as one without supportsInterface does: that is an answer
       if (result?.result?.result !== true) return undefined;
       const value = constantValue(result);
+      // (a call that ran out of time or energy, or failed with no word of why, says nothing of the contract)
+      // Only a revert is the contract's own "no", as one without supportsInterface gives
+      const reverted = result.transaction?.ret?.[0]?.contractRet === 'REVERT' || /revert/i.test(decodeNodeMessage(result.result.message));
+      if (value === undefined && !reverted) return undefined;
       nft = value !== undefined && BigInt('0x' + value) === 1n;
       this.nftContracts.set(token, nft);
     }
@@ -1339,7 +1553,7 @@ export class TronLinkOnChainCapability implements OnChainCapability {
    * call that succeeds does not mean the token moved (see tokensMoved). For a
    * TRC721 transferFrom(), which item, and whether it moved.
    */
-  private async tokenTransferOf(contract: any, txInfo: any): Promise<{ token_transfer?: Record<string, string>; note?: string }> {
+  private async tokenTransferOf(contract: any, txInfo: any, succeeded: boolean, final = false): Promise<{ token_transfer?: Record<string, string>; note?: string }> {
     const value = contract?.parameter?.value;
     const data = String(value?.data ?? '');
     const hexAddress = /^41[0-9a-f]{40}$/i;
@@ -1356,9 +1570,8 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       to: hexToAddress('41' + args[1].slice(-40)),
     };
     const amount = BigInt('0x' + args[2]);
-    const logs: any[] = Array.isArray(txInfo?.log) ? txInfo.log : [];
-    const succeeded = txInfo?.result !== 'FAILED' && (!txInfo?.receipt?.result || txInfo.receipt.result === 'SUCCESS');
-    const tokenTransfers = logs.filter((log) => log.address?.toLowerCase() === to20ByteHex(transfer.token) && log.topics?.[0]?.toLowerCase() === TRANSFER_EVENT);
+    const logs: any[] = eventsOf(txInfo);
+    const tokenTransfers = logs.filter((log) => log.address?.slice(-40).toLowerCase() === to20ByteHex(transfer.token) && log.topics?.[0]?.toLowerCase() === TRANSFER_EVENT);
     // A TRC721 Transfer event carries the item's id as a fourth topic; some
     // TRC721 contracts do not answer supportsInterface
     const nft = !fromCaller && (tokenTransfers.some((log) => log.topics.length === 4) || (await this.isNft(transfer.token, transfer.from)));
@@ -1369,7 +1582,11 @@ export class TronLinkOnChainCapability implements OnChainCapability {
         log.topics[2]?.slice(-40).toLowerCase() === to20ByteHex(transfer.to) && /^[0-9a-f]{64}$/i.test(log.topics[3]) && BigInt('0x' + log.topics[3]) === amount);
       return {
         token_transfer: { ...item, transferred: String(moved) },
-        ...(!succeeded || moved ? {} : { note: `The call succeeded, but the token recorded no transfer of item ${amount} to ${transfer.to}: nothing was received.` }),
+        ...(!succeeded || moved ? {} : {
+          note: final
+            ? `The call succeeded, but its final receipt records no transfer of item ${amount} to ${transfer.to}: the token did not move it.`
+            : `The call succeeded, but this receipt records no transfer of item ${amount} to ${transfer.to}: the token may have refused it, or the node's record may not be complete yet. Ask again before sending it again.`,
+        }),
       };
     }
     const unchecked = nft === undefined
@@ -1380,28 +1597,41 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     return {
       token_transfer: { ...transfer, amount: String(amount), received: String(received) },
       ...(!succeeded || received === amount ? unchecked : {
-        note: received === 0n
-          ? `The call succeeded, but the token recorded no transfer to ${transfer.to}: nothing was received.`
-          : `The recipient received ${received} of the ${amount} sent: the token kept the rest.`,
+        note: received > amount
+          ? `The recipient received ${received}, more than the ${amount} sent: the token added the rest.`
+          : final
+            ? received === 0n
+              ? `The call succeeded, but its final receipt records no transfer to ${transfer.to}: the token did not move it.`
+              : `Its final receipt records ${received} of the ${amount} sent reaching the recipient: the token kept the rest.`
+            : received === 0n
+              ? `The call succeeded, but this receipt records no transfer to ${transfer.to}: the token may have refused it, or the node's record may not be complete yet. Ask again before sending it again.`
+              : `This receipt records ${received} of the ${amount} sent reaching the recipient: a token that takes a fee keeps the rest, ` +
+                'but the node\'s record may also not be complete yet. Ask again before counting on the difference.',
       }),
     };
   }
 
-  /** The latest block's time (ms): the chain's "now". */
-  private async latestBlockTime(): Promise<number> {
-    const timeOf = (block: any) => Number(block?.block_header?.raw_data?.timestamp);
+  /** The latest block's time (ms): the chain's "now" — or, of `walletsolidity`, that of the latest final block. */
+  private async latestBlockTime(api: 'wallet' | 'walletsolidity' = 'wallet'): Promise<number> {
+    return (await this.latestBlockHeader(api)).timestamp;
+  }
+
+  /** The number and time of the latest block — or, of `walletsolidity`, of the latest final block. */
+  private async latestBlockHeader(api: 'wallet' | 'walletsolidity'): Promise<{ number: number; timestamp: number }> {
+    const headerOf = (block: any) => block?.block_header?.raw_data ?? {};
     // The header alone; a node without that call gives the whole block
-    let time = timeOf(await this.tronGridPost('/wallet/getblock', { detail: false }).catch(() => undefined));
-    if (!(time > 0)) time = timeOf(await this.tronGridPost('/wallet/getnowblock', {}));
-    if (!(time > 0)) throw new Error('Could not read the latest block\'s time from the node: nothing was done');
-    return time;
+    let header = headerOf(await this.tronGridPost(`/${api}/getblock`, { detail: false }).catch(() => undefined));
+    if (!(Number(header.timestamp) > 0)) header = headerOf(await this.tronGridPost(`/${api}/getnowblock`, {}));
+    if (!(Number(header.timestamp) > 0)) throw new Error('Could not read the latest block\'s time from the node: nothing was done');
+    return { number: Number(header.number), timestamp: Number(header.timestamp) };
   }
 
   // ── 6. getHistory ──────────────────────────────────────
 
   async getHistory(params: ChainHistoryParams): Promise<ChainTransactionList & { trc20_transfers: unknown[] }> {
     if (params.address !== undefined) assertTronAddress('address', params.address);
-    const addr = params.address || (await this.selectedAccount());
+    if (!params.address) return this.readSelected((address) => this.getHistory({ ...params, address }));
+    const addr = params.address;
     const limit = params.limit ?? 20;
     assertPositiveInteger('limit', limit, 200);
 
@@ -1409,7 +1639,9 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     // list with its own cursor; the fingerprint returned carries both
     // (null: that list has no more pages). A plain TronGrid fingerprint pages
     // the transactions only.
-    let cursors: { tx: string | null; trc20: string | null } = { tx: null, trc20: null };
+    // It also names the account it pages: TronGrid's cursor, given for another
+    // account, gives that one's first page
+    let cursors: { tx: string | null; trc20: string | null; address?: string } = { tx: null, trc20: null };
     if (params.fingerprint?.startsWith(HISTORY_CURSOR)) {
       try {
         cursors = JSON.parse(Buffer.from(params.fingerprint.slice(HISTORY_CURSOR.length), 'base64url').toString('utf8'));
@@ -1417,6 +1649,16 @@ export class TronLinkOnChainCapability implements OnChainCapability {
         if (!valid(cursors?.tx) || !valid(cursors?.trc20)) throw new Error('not a cursor');
       } catch {
         throw new Error(`Invalid fingerprint: ${JSON.stringify(params.fingerprint)} is not one this tool returned.`);
+      }
+      // (one of a version before it named the account: which account it pages is not known)
+      if (typeof cursors.address !== 'string') {
+        throw new Error('This fingerprint was returned by an earlier version of this server and no longer pages: ask again without a fingerprint, from the first page.');
+      }
+      if (!sameAccount(cursors.address, addr)) {
+        throw new Error(
+          `This fingerprint pages the history of ${cursors.address}, not of ${addr}: ` +
+          'its next page was not read. Ask without a fingerprint for the first page of this account.',
+        );
       }
     } else if (params.fingerprint) {
       cursors = { tx: params.fingerprint, trc20: null };
@@ -1438,10 +1680,11 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     const transfers = trc20.items.filter((item: { type?: string }) => item.type !== 'Approval');
     const nfts = new Map<string, boolean | undefined>();
     for (const token of new Set<string>(transfers.map((item: any) => item.token_info?.address).filter(Boolean))) {
+      if (isRequestCancelled()) throw new Error('Cancelled by the client');
       nfts.set(token, await this.isNft(token, addr)); // one at a time: a keyless TronGrid's rate limit
     }
 
-    const next = { tx: transactions.next, trc20: trc20.next };
+    const next = { tx: transactions.next, trc20: trc20.next, address: addr };
     return {
       address: addr,
       transactions: transactions.items,
@@ -1521,7 +1764,7 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       }
       amountSun = parseTrxAmount('amount_trx', params.amount_trx);
     }
-    const owner = params.action === 'query' ? await this.selectedAccount() : await this.accountToActFor();
+    const owner = params.action === 'query' ? await this.wallet.getAddress() : await this.accountToActFor();
     const resource = params.resource || 'BANDWIDTH';
 
     if (params.action === 'query') {
@@ -1535,17 +1778,19 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       const receivers: string[] = index.toAccounts ?? [];
       const pairs = [];
       for (const to of receivers) {
+        if (isRequestCancelled()) throw new Error('Cancelled by the client');
         pairs.push(await this.tronGridPost('/wallet/getdelegatedresourcev2', {
           fromAddress: owner,
           toAddress: to,
           visible: true,
-        }));
+        }, { exactNumbers: true }));
       }
       let delegations = pairs.flatMap((pair) => pair.delegatedResource ?? []);
       if (params.resource) {
         const field = params.resource === 'ENERGY' ? 'frozen_balance_for_energy' : 'frozen_balance_for_bandwidth';
         delegations = delegations.filter((d: Record<string, number>) => (d[field] ?? 0) > 0);
       }
+      this.show(owner, true);
       return {
         success: true,
         delegations,
@@ -1621,25 +1866,28 @@ export class TronLinkOnChainCapability implements OnChainCapability {
   private oneAtATime<T>(owner: string, call: () => Promise<T>): Promise<T> {
     const waited = this.waiting > 0;
     this.waiting++;
-    const turn = ++this.turns;
+    const made = requestOrder();
     const start = async () => {
       if (isRequestCancelled()) {
         throw new Error('The request was cancelled while it waited for an earlier transaction to finish: nothing was sent.');
       }
       // Sent before that refusal was given ("it already happened — do not
       // send it again"): its client had not read it when it sent this one
-      if (this.toldOnce && turn <= this.toldOnce.upTo) throw new Error(this.toldOnce.message);
+      if (this.toldOnce && made <= this.toldOnce.upTo) throw new Error(this.toldOnce.message);
       // The call acts for the account selected when it was made, to its end:
       // one selected while it waited is not the one it was asked for
-      const selected = waited ? await this.selectedAccount() : owner;
+      const selected = waited ? await this.wallet.getAddress() : owner;
       if (selected !== owner) {
-        this.toldAccount = selected;
+        this.show(selected);
         throw new Error(
           `The account selected in TronLink changed from ${owner} to ${selected} while this call waited for an earlier transaction: ` +
           `it was made for ${owner}, so nothing was prepared or sent. Call again to act for ${selected}.`,
         );
       }
-      return call();
+      // Its result names the account; a failure need not
+      const result = await call();
+      this.show(owner);
+      return result;
     };
     const run = this.queue.then(start, start).finally(() => { this.waiting--; });
     this.queue = run.catch(() => {});
@@ -1757,82 +2005,170 @@ export class TronLinkOnChainCapability implements OnChainCapability {
    * Refuse to start a transaction while one sent earlier has no known
    * outcome: if it still lands, it changes the balance or allowance the new
    * one is about to check, and a retried transfer would be sent twice. It is
-   * settled once it is found on-chain — this call is then refused once more,
-   * with its outcome, since a retry of it would repeat it — or once the chain
-   * is past its expiration without it (the chain's time, not this machine's),
-   * when sending it again is safe. A failed lookup settles nothing.
+   * settled once it is found in a final block — this call is then refused
+   * once more, with its outcome, since a retry of it would repeat it (unless
+   * its reply told that outcome already) — or once the final blocks are past
+   * its expiration without it (the chain's time, not this machine's), when
+   * sending it again is safe. While its block is not final yet, this waits.
+   * A failed lookup settles nothing.
+   *
+   * One whose reply told it as done holds nothing up: no retry follows it.
+   * It is told again, by a later call, only should it turn out otherwise once
+   * final. One told as failed is held to, as one with no outcome: a retry
+   * follows it.
    *
    * A swap's token approval is no transfer a retry could repeat: once it is
    * on-chain, the retried swap finds the allowance and goes ahead.
    */
-  private async assertNoUnsettledTransactions(): Promise<void> {
+  private async assertNoUnsettledTransactions(waitUntil = Date.now() + FINALITY_WAIT_MS): Promise<void> {
     for (const [txId, entry] of this.unsettled) {
-      const { expiration, approval, transfer } = entry;
+      const { expiration, approval, contract, transfer, ref, told } = entry;
+      const holds = !told || told.failed;
+      // Judged by the record of final blocks (/walletsolidity): a block only
+      // the latest ones hold may still be dropped, and its outcome with it
       let info: any;
-      let block: any;
-      try {
-        info = await this.tronGridPost('/wallet/gettransactioninfobyid', { value: txId });
-        if (info?.id && !sameId(info.id, txId)) throw new Error(`the node answered with the receipt of another transaction (${String(info.id)})`);
-        if (!info?.id) {
-          // The latest block's header only (getnowblock would return all its transactions)
-          block = await this.tronGridPost('/wallet/getblock', { detail: false }).catch(() => undefined);
-          // A node without getblock: the whole latest block, or this would never count as expired
-          if (typeof block?.block_header?.raw_data?.timestamp !== 'number') {
-            block = await this.tronGridPost('/wallet/getnowblock', {});
+      let inBlock: number | undefined;
+      let expired: boolean;
+      let seen: any;
+      let unreceipted: any;
+      let failed: boolean;
+      for (;;) {
+        [info, inBlock, expired, seen, unreceipted, failed] = [undefined, undefined, false, undefined, undefined, false];
+        try {
+          const receipt = async (api: 'wallet' | 'walletsolidity') => {
+            const answer = await this.tronGridPost(`/${api}/gettransactioninfobyid`, { value: txId });
+            if (answer?.id && !sameId(answer.id, txId)) throw new Error(`the node answered with the receipt of another transaction (${String(answer.id)})`);
+            if (!answer?.id && !knowsNone(answer)) throw new Error(`the node gave no receipt and did not say it has none: ${JSON.stringify(answer).slice(0, 200)}`);
+            return answer;
+          };
+          const body = async (api: 'wallet' | 'walletsolidity') => {
+            const answer = await this.tronGridPost(`/${api}/gettransactionbyid`, { value: txId });
+            if (answer?.txID && !sameId(answer.txID, txId)) throw new Error(`the node answered with another transaction (${String(answer.txID)})`);
+            if (!answer?.txID && !knowsNone(answer)) throw new Error(`the node gave no transaction and did not say it has none: ${JSON.stringify(answer).slice(0, 200)}`);
+            return answer;
+          };
+          // Only the record of final blocks tells what happened: what that of
+          // the latest blocks holds may still be dropped, or be read from a
+          // node behind or on another fork — it only tells whether to wait
+          // (a lookup that fails takes nothing away from what the others tell: only if none tells it is it the answer)
+          let unread: unknown;
+          const tried = <T>(lookup: Promise<T>) => lookup.catch((err) => { unread ??= err; return undefined; });
+          info = await tried(receipt('walletsolidity'));
+          if (!info?.id) {
+            seen = await tried(body('walletsolidity'));
+            if (!seen?.txID) {
+              const live = await receipt('wallet').catch(() => undefined);
+              // Expired once the final blocks reach past its expiration without it
+              // (a minute's margin: the lookups may reach nodes a few blocks apart),
+              // and none of those it could be in holds it — a node may hold a
+              // transaction in a block and still not find it by its id. Looked at
+              // also while a node still tells it in a block: one stuck, or on a
+              // fork dropped since, would hold it up for good
+              const head = await this.latestBlockHeader('walletsolidity').catch((err) => { if (!live?.id) throw err; });
+              if (head && head.timestamp > expiration + EXPIRY_MARGIN_MS) {
+                const block = await this.finalBlockHolding(txId, ref, expiration, head);
+                // (one that names no block it was made on is looked for by its id alone: every lookup must have answered)
+                if (block === undefined && !ref && unread) throw unread;
+                if (block === undefined) expired = true;
+                else seen = { txID: txId, blockNumber: block };
+              } else if (live?.id) {
+                inBlock = Number(live.blockNumber);
+              } else if (unread) {
+                throw unread;
+              }
+            }
+            // A contract call is judged by its final receipt alone: no other record tells what it did
+            if (seen?.txID && contract) [unreceipted, seen] = [seen, undefined];
           }
+          // (an outcome that cannot be read is asked again by the next call: neither "it happened" nor "it did not")
+          // (a failure the receipt tells is one; only a contract call needs its outcome looked up)
+          if (info?.id && !approval) {
+            failed = contract
+              ? (await this.callFailure(info, txId, 'walletsolidity')) !== undefined
+              : info.result === 'FAILED' || (!!callOutcome(info.receipt?.result) && info.receipt.result !== 'SUCCESS');
+          }
+        } catch (err) {
+          // (asked again by a later call: nothing read is judged by)
+          if (!holds) {
+            [info, inBlock, expired, seen] = [undefined, undefined, false, undefined];
+            break;
+          }
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new Error(`Could not check transaction ${txId}, sent earlier without a known outcome, so this transaction was not started: ${detail}`);
         }
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
-        throw new Error(`Could not check transaction ${txId}, sent earlier without a known outcome, so this transaction was not started: ${detail}`);
+        // A swap's approval is judged by the allowance the swap reads: it goes ahead
+        if ((inBlock === undefined && !unreceipted) || approval || !holds) break;
+        if (Date.now() + BROADCAST_LOOKUP_INTERVAL_MS > waitUntil || isRequestCancelled()) {
+          const where = unreceipted
+            ? `is in final block${unreceipted.blockNumber === undefined ? '' : ` ${unreceipted.blockNumber}`}, but its final receipt cannot be read yet: what it did is not known`
+            : `is in block ${inBlock}, which is not final yet: its outcome may still change`;
+          throw new Error(
+            `Transaction ${txId}, sent earlier${told ? '' : ' without a known outcome'}, ${where}, so this transaction was not started. Ask again in a minute.`,
+          );
+        }
+        await new Promise((resolve) => setTimeout(resolve, BROADCAST_LOOKUP_INTERVAL_MS));
+      }
+      // Put back meanwhile — its client cancelled before it read the reply, so
+      // nothing of it was told — or settled by another call: judged as it is now
+      if (this.unsettled.get(txId) !== entry) return this.assertNoUnsettledTransactions(waitUntil);
+      if (inBlock !== undefined || unreceipted) {
+        // (one told as done is looked at again by a later call, once final)
+        if (approval) this.settled(txId);
+        continue;
       }
       if (info?.id) {
         this.settled(txId);
         if (approval) continue;
-        const failed = info.result === 'FAILED' || (info.receipt?.result && info.receipt.result !== 'SUCCESS');
         // Judged as when the result comes at once: a refused transfer is no transfer
-        const moved = transfer && tokensMoved(Array.isArray(info.log) ? info.log : [], transfer);
+        const moved = transfer && tokensMoved(eventsOf(info), transfer);
+        // Final as its reply told it: nothing to tell again
+        if (told && told.failed === failed && (failed || told.moved === moved)) continue;
         const refused = !failed && moved === 0n;
         // A client that cancels this call never sees the refusal, so the next call must get it
-        if (!failed) onRequestCancelled(() => this.unsettled.set(txId, entry));
-        const landed = `Transaction ${txId}, sent earlier without a known outcome, is now on-chain in block ${info.blockNumber}`;
+        if (!failed || told) onRequestCancelled(() => this.unsettled.set(txId, entry));
+        // (told otherwise by its reply, from a block that was not final then)
+        const landed = `${told ? 'What its reply told has changed: t' : 'T'}ransaction ${txId}, sent earlier${told ? '' : ' without a known outcome'}, ` +
+          `is now on-chain in block ${info.blockNumber}`;
         throw this.once(
           failed
             ? `${landed}, but its contract call failed, so it did not happen. This transaction was not started; call again to send it.`
             : refused
-              ? `${landed}, but the token recorded no transfer to ${transfer?.to}: it may have refused it without failing the call. ` +
-                'This transaction was not started. Check the balances before sending again.'
+              ? `${landed}, but its receipt records no transfer to ${transfer?.to}: the token did not move it. ` +
+                'This transaction was not started. Read that one with chain_get_tx before sending again.'
               : `${landed}${transfer ? ` (the recipient received ${moved})` : ''}. This transaction was not started: if it repeats that one, it already happened — do not send it again. ` +
               'Otherwise call again to send it.',
         );
       }
-      const chainTime = block?.block_header?.raw_data?.timestamp;
-      // A minute's margin: the two lookups may reach nodes a few blocks apart
-      if (typeof chainTime === 'number' && chainTime > expiration + EXPIRY_MARGIN_MS) {
-        // One empty answer may come from a node that lags: ask the other lookup too before forgetting it
-        let seen: any;
-        try {
-          seen = await this.tronGridPost('/wallet/gettransactionbyid', { value: txId });
-          if (seen?.txID && !sameId(seen.txID, txId)) throw new Error(`the node answered with another transaction (${String(seen.txID)})`);
-        } catch (err) {
-          const detail = err instanceof Error ? err.message : String(err);
-          throw new Error(`Could not check transaction ${txId}, sent earlier without a known outcome, so this transaction was not started: ${detail}`);
-        }
-        if (!seen?.txID) {
-          // Expired without landing: it never happened, so sending it again is safe
-          this.settled(txId);
-          continue;
-        }
+      if (seen?.txID) {
         // On-chain, though the node gives no receipt for it (one that keeps
         // none would hold up every later transaction for good)
+        // A transfer of TRX (a stake, a delegation) in a final block happened:
+        // it has no call to fail
         this.settled(txId);
-        if (approval) continue;
+        if (approval || told) continue;
         // A client that cancels this call never sees the refusal, so the next call must get it
         onRequestCancelled(() => this.unsettled.set(txId, entry));
+        const where = seen.blockNumber === undefined ? 'on-chain in a final block' : `on-chain in final block ${seen.blockNumber}`;
         throw this.once(
-          `Transaction ${txId}, sent earlier without a known outcome, is on-chain, but this node gives no receipt for it: whether its ` +
-          'call succeeded is not known here. This transaction was not started: look that one up before sending it again; otherwise call again.',
+          `Transaction ${txId}, sent earlier without a known outcome, is ${where}. This transaction was not started: if it repeats that one, ` +
+          'it already happened — do not send it again. Otherwise call again to send it.',
         );
       }
+      if (expired) {
+        // (asked of the chain it was sent to: an address made to serve another one meanwhile does not know it)
+        await this.verifyNodeNetwork();
+        // Expired without landing: it never happened, so sending it again is safe
+        this.settled(txId);
+        // ...though its reply told it as done: from a block dropped since, or before any block held it
+        if (!told || told.failed) continue;
+        onRequestCancelled(() => this.unsettled.set(txId, entry));
+        throw this.once(
+          `What its reply told has changed: transaction ${txId}, sent earlier, expired without being in a final block, so it did not ` +
+          'happen. This transaction was not started; call again to send it.',
+        );
+      }
+      // Told as done, and not final yet: a later call looks at it again
+      if (!holds) continue;
       const validUntil = Number.isFinite(expiration) ? ` (it stays valid until ${new Date(expiration).toISOString()})` : '';
       throw new Error(
         approval
@@ -1847,15 +2183,65 @@ export class TronLinkOnChainCapability implements OnChainCapability {
   }
 
   /**
-   * Wait until the transaction the node accepted last is in a block. A
-   * transfer of TRX, a stake or a delegation is told as sent once the node
-   * takes it, a few seconds before a block holds it: until then the account's
-   * balance still counts what it spends, and the next transaction would be
-   * checked — and put to the wallet — against money that is on its way out.
+   * The final block that holds `txId`, looked through from the block it was
+   * made on to the first one past its expiration — none, once every one of
+   * those is read and none holds it. Anything short of that (a block not
+   * read, one whose transactions were not all given, final blocks that do
+   * not reach past its expiration yet, a request cancelled) proves nothing:
+   * this throws.
    */
+  private async finalBlockHolding(txId: string, ref: Unsettled['ref'], expiration: number, head: { number: number; timestamp: number }): Promise<number | undefined> {
+    // (a transaction names the block it was made on, and is valid only on a chain that holds it: one that names none is in no block)
+    if (!ref) return undefined;
+    const numberOf = (block: any) => Number(block?.block_header?.raw_data?.number);
+    // (the one latest block read, which told it expired: another read may reach a node behind it)
+    if (!Number.isSafeInteger(head.number) || head.number < 0) throw new Error('could not read the number of the latest final block');
+    // A transaction names its block by the last two bytes of its number: the
+    // latest such one by the time it expired, made minutes before (counted at
+    // a block every 3 s back from the latest: a day more for slots without one)
+    const by = Math.min(head.number, head.number - Math.floor(Math.max(0, head.timestamp - expiration) / BLOCK_INTERVAL_MS) + BLOCKS_PER_DAY);
+    const made = by - ((by - parseInt(ref.bytes, 16)) & 0xffff);
+    if (made < 0) return undefined;
+    const block = await this.tronGridPost('/walletsolidity/getblockbynum', { num: made });
+    if (!/^[0-9a-f]{64}$/i.test(String(block?.blockID)) || numberOf(block) !== made) {
+      throw new Error(`could not read final block ${made}, the one ${txId} was made on`);
+    }
+    // Made on another block of that number: it is valid on another chain only
+    if (block.blockID.slice(16, 32).toLowerCase() !== ref.hash.toLowerCase()) return undefined;
+    for (let start = made + 1; start <= head.number; start += 100) {
+      // (given up on: the client that asked is gone, and the next call asks again)
+      if (isRequestCancelled()) throw new Error('the request was cancelled while the final blocks were looked through');
+      const end = Math.min(start + 100, head.number + 1);
+      const blocks = (await this.tronGridPost('/walletsolidity/getblockbylimitnext', { startNum: start, endNum: end }))?.block;
+      const sorted = Array.isArray(blocks) ? [...blocks].sort((a, b) => numberOf(a) - numberOf(b)) : [];
+      if (sorted.length !== end - start || sorted.some((b, i) => numberOf(b) !== start + i)) {
+        throw new Error(`could not read final blocks ${start} to ${end - 1}, which ${txId} could be in`);
+      }
+      for (const b of sorted) {
+        const transactions = Array.isArray(b.transactions) ? b.transactions : [];
+        // (told by the hash of what it holds, not by an id a node names)
+        if (transactions.some((t: any) => blockTransactionId(t) === txId.toLowerCase())) return numberOf(b);
+        // Held by none of them only if the node gave them all: as many as its header names
+        // (a header without its root says nothing of them: an empty block names the zero hash)
+        const named = b.block_header?.raw_data?.txTrieRoot;
+        if (typeof named !== 'string' || transactionsRoot(transactions) !== named.toLowerCase()) {
+          throw new Error(`final block ${numberOf(b)}, which ${txId} could be in, was given without all of its transactions`);
+        }
+        // (no block past its expiration takes it in)
+        if (Number(b.block_header?.raw_data?.timestamp) > expiration) return undefined;
+      }
+    }
+    throw new Error(`the final blocks read (up to ${head.number}) do not reach past the expiration of ${txId} yet`);
+  }
+
   /** A refusal that is given once (the next call goes ahead): also to the calls already made, which wait their turn. */
   private once(message: string): Error {
-    this.toldOnce = { upTo: this.turns, message };
+    // (and to those made until the request told it has its answer: a batch
+    // goes on with its other steps first, and a retry sent meanwhile was
+    // sent by a client that has not read this)
+    const told = { upTo: Infinity, message };
+    this.toldOnce = told;
+    onRequestAnswered(() => { told.upTo = requestsMade(); });
     return new Error(message);
   }
 
@@ -1865,6 +2251,13 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     if (this.accepted?.txId === txId) this.accepted = undefined;
   }
 
+  /**
+   * Wait until the transaction the node accepted last is in a block. A
+   * transfer of TRX, a stake or a delegation is told as sent once the node
+   * takes it, a few seconds before a block holds it: until then the account's
+   * balance still counts what it spends, and the next transaction would be
+   * checked — and put to the wallet — against money that is on its way out.
+   */
   private async awaitAccepted(): Promise<void> {
     const sent = this.accepted;
     if (!sent) return;
@@ -1874,9 +2267,11 @@ export class TronLinkOnChainCapability implements OnChainCapability {
         throw new Error(`The request was cancelled while it waited for transaction ${sent.txId}, sent just before, to be in a block: nothing was sent.`);
       }
       try {
-        const info = await this.tronGridPost('/wallet/gettransactioninfobyid', { value: sent.txId });
-        // (a node that keeps no receipts still has the transaction itself, once a block holds it)
-        if (sameId(info?.id, sent.txId) || (await this.isTransactionOnChain(sent.txId, 1))) {
+        const info = await this.tronGridPost('/wallet/gettransactioninfobyid', { value: sent.txId }).catch(() => undefined);
+        // (a node that keeps no receipts still has the transaction itself, once a block holds it;
+        // and one whose record of the latest blocks fails may still have that of the final ones)
+        if (sameId(info?.id, sent.txId) || (await this.isTransactionOnChain(sent.txId, 1)) ||
+          sameId((await this.tronGridPost('/walletsolidity/gettransactionbyid', { value: sent.txId }).catch(() => undefined))?.txID, sent.txId)) {
           this.accepted = undefined;
           return;
         }
@@ -1903,46 +2298,89 @@ export class TronLinkOnChainCapability implements OnChainCapability {
 
   /** The account a call of another tool told the client (tl_wallet_connect): the chain tools act for it without asking back. */
   accountTold(address: string): void {
-    this.toldAccount = address;
+    this.show(address);
   }
 
-  /** The account selected in TronLink, for a call that only reads: its answer tells the client which one. */
-  private async selectedAccount(): Promise<string> {
+  /**
+   * A read of the account selected in TronLink: its answer tells the client
+   * which one — if it has one (a read that failed names none).
+   */
+  private async readSelected<T>(read: (address: string) => Promise<T>): Promise<T> {
     const address = await this.wallet.getAddress();
-    // The first one is the one the client works with. A switch after that is
-    // told by the call that would prepare a transaction (or by
-    // tl_wallet_connect) — not passed over because a read came in between
-    // (a flow reads the balance, then sends: of the new account, unasked)
-    this.toldAccount ??= address;
-    return address;
+    const result = await read(address);
+    this.show(address, true);
+    return result;
   }
 
   /**
    * The account selected in TronLink, for a call that prepares a transaction.
-   * It is refused — once — if that is no longer the account this server last
-   * answered for: the client checked one account (its balance, its stake),
-   * and would be preparing a transaction for another without knowing.
+   * It is refused — once — if that is not the account the client had last
+   * been shown when it made the call: it checked one account (its balance,
+   * its stake), and would be preparing a transaction for another without
+   * knowing. Calls made side by side are all refused; one made once the
+   * refusal was read goes ahead. A read does not settle a switch, though:
+   * the account last shown by a call that acted (or by tl_wallet_connect)
+   * must be this one too — a flow reads the balance, then sends, and would
+   * send from the new account unasked.
    */
   private async accountToActFor(): Promise<string> {
-    // Calls made side by side: all those already made when one of them
-    // finds the switch are refused with it — the client has not been told
-    // of it yet when it sent them
-    const call = ++this.calls;
-    const address = await this.selectedAccount();
-    // (read once the wallet has answered: of calls made side by side, the first to see the switch tells it)
-    const told = this.toldAccount;
-    this.toldAccount = address;
-    if (told && told !== address) this.switched = { from: told, to: address, upTo: this.calls };
-    const switched = this.switched;
-    if (switched && call <= switched.upTo && switched.to === address) {
-      // A client that cancels this call never sees the refusal, so the next call must get it
-      onRequestCancelled(() => { if (this.toldAccount === address) this.toldAccount = switched.from; });
+    const made = requestOrder();
+    const address = await this.wallet.getAddress();
+    const other = this.accountsShownBefore(made).find((shown) => shown !== address);
+    if (other) {
+      // (this refusal names it; a transaction that went through does — see `oneAtATime`)
+      this.show(address);
       throw new Error(
-        `The account selected in TronLink changed from ${switched.from} to ${address}: ` +
+        `The account selected in TronLink changed from ${other} to ${address}: ` +
         `nothing was prepared or sent. Call again to act for ${address}.`,
       );
     }
     return address;
+  }
+
+  /**
+   * Note an account the answer to this request names. The client has seen it
+   * once that answer reaches it — not before (a batch goes on with its other
+   * steps first), and never if it cancelled the request.
+   */
+  private show(address: string, read = false): void {
+    // The later steps of a batch go on from what its earlier ones were told
+    const here = this.shownHere();
+    here.push({ address, read: read && [...this.shown, ...here].some((shown) => !shown.read) });
+    onRequestRead(() => {
+      // (the first account shown is the one the client works with, read or not)
+      const entry = { upTo: requestsMade(), address, read: read && this.shown.some((shown) => !shown.read) };
+      // One that tells nothing new is left out: what the client had been shown, whenever it asks, stays the same
+      const last = this.shown.at(-1);
+      if (last?.address === address && (entry.read || !last.read)) return;
+      this.shown.push(entry);
+      // Every request still to ask — the oldest one being handled included,
+      // however long it waits — sees those shown before it was made: of them,
+      // only the last one, and the last one of a call that acted, tell it anything
+      if (this.shown.length > 1000) {
+        const oldest = oldestRequestRunning();
+        const seenByAll = this.shown.filter((shown) => shown.upTo < oldest);
+        const telling = [seenByAll.at(-1), seenByAll.filter((shown) => !shown.read).at(-1)];
+        this.shown = this.shown.filter((shown) => shown.upTo >= oldest || telling.includes(shown));
+      }
+    });
+  }
+
+  /** The accounts the request being handled was told of so far: a batch's earlier steps. */
+  private shownHere(): Array<{ address: string; read: boolean }> {
+    return keptForRequest(this, () => []);
+  }
+
+  /**
+   * The accounts the client had last been shown when it made request `made`
+   * (see `requestOrder`) — by any answer, and by one of a call that acted —
+   * and those the request itself has been told of since, in earlier steps.
+   */
+  private accountsShownBefore(made: number): string[] {
+    const last = (shown: Array<{ address: string; read: boolean }>) =>
+      [shown.at(-1)?.address, shown.filter((entry) => !entry.read).at(-1)?.address];
+    return [...last(this.shown.filter((shown) => shown.upTo < made)), ...last(this.shownHere())]
+      .filter((address): address is string => !!address);
   }
 
   /**
@@ -1953,7 +2391,7 @@ export class TronLinkOnChainCapability implements OnChainCapability {
     let balance: bigint;
     if (!token) {
       const account = await this.tronGridPost('/wallet/getaccount', { address: owner, visible: true });
-      balance = BigInt(account.balance ?? 0);
+      balance = sunBalanceOf(account);
     } else {
       const result = await this.tronGridPost('/wallet/triggerconstantcontract', {
         owner_address: owner,
@@ -1986,7 +2424,9 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       const msg = err instanceof Error ? err.message : String(err);
       const unknown = err instanceof OutcomeUnknownError;
       const note = `${msg.replace(/[.!]?$/, '.')} Before that, the token approval for this swap (tx ${approvalTxId}) was confirmed in TronLink and is on-chain: ` +
-        `its fee was paid, and it remains in effect (a later swap of that amount needs no new one)${unknown ? '' : ' — the swap itself did not happen'}.`;
+        `its fee was paid, and ${unknown
+          ? 'the swap uses it up if it did happen — read the allowance before counting on it'
+          : 'it remains in effect (a later swap of that amount needs no new one) — the swap itself did not happen'}.`;
       throw unknown ? new OutcomeUnknownError(note) : new Error(note);
     }
   }
@@ -2218,6 +2658,12 @@ export class TronLinkOnChainCapability implements OnChainCapability {
       throw new Error(`Invalid permission_id: ${JSON.stringify(params.permission_id)}. Active permissions start at 2.`);
     }
     const owner = await this.accountToActFor();
+    // After a transaction that is under way: a setup of permissions still to
+    // be confirmed in TronLink would leave this one signed for in vain
+    return this.oneAtATime(owner, () => this.runCreateMultisigTx(params, owner, permissionId));
+  }
+
+  private async runCreateMultisigTx(params: ChainCreateMultisigTxParams, owner: string, permissionId: number): Promise<ChainUnsignedTxResult> {
     // A setup of permissions sent just before is in a block a few seconds
     // later: until then the account does not have the permission — and one
     // whose outcome is not known may yet change who can sign for it
@@ -2317,7 +2763,8 @@ export class TronLinkOnChainCapability implements OnChainCapability {
 
   async getStakingInfo(address?: string): Promise<ChainStakingInfo & { delegated_bandwidth_sun: number; delegated_energy_sun: number }> {
     if (address !== undefined) assertTronAddress('address', address);
-    const addr = address || (await this.selectedAccount());
+    if (!address) return this.readSelected((selected) => this.getStakingInfo(selected));
+    const addr = address;
 
     const readAccount = () => this.tronGridPost('/wallet/getaccount', {
       address: addr,

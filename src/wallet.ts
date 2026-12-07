@@ -30,7 +30,11 @@ export interface WalletConnection {
 
 // ── Request cancellation ────────────────────────────────
 
-const requestSignal = new AsyncLocalStorage<AbortSignal>();
+const request = new AsyncLocalStorage<{ signal?: AbortSignal; answered: Array<() => void>; order: number; kept: Map<object, unknown> }>();
+/** The requests made so far, counted (see `requestOrder`). */
+let requests = 0;
+/** The order of each request still being handled, oldest first. */
+const running = new Set<number>();
 
 /**
  * Run a tool call bound to the MCP request's abort signal.
@@ -39,17 +43,76 @@ const requestSignal = new AsyncLocalStorage<AbortSignal>();
  * transaction would be broadcast for a call the client already gave up on.
  */
 export function runWithRequestSignal<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
-  return signal ? requestSignal.run(signal, fn) : fn();
+  const store = { signal, answered: [] as Array<() => void>, order: ++requests, kept: new Map<object, unknown>() };
+  running.add(store.order);
+  return request.run(store, fn).finally(() => {
+    running.delete(store.order);
+    for (const callback of store.answered) callback();
+  });
+}
+
+/**
+ * Call `callback` once the MCP request being handled has its answer — at once
+ * outside of one. Until then its client has read nothing of what the request
+ * was told (a batch goes on with its other steps before it answers).
+ */
+export function onRequestAnswered(callback: () => void): void {
+  const store = request.getStore();
+  if (store) store.answered.push(callback);
+  else callback();
+}
+
+/**
+ * Call `callback` once the MCP request being handled has its answer, if its
+ * client reads it: not if it cancelled the request. At once outside of one.
+ */
+export function onRequestRead(callback: () => void): void {
+  const store = request.getStore();
+  if (store) store.answered.push(() => { if (!store.signal?.aborted) callback(); });
+  else callback();
+}
+
+/**
+ * When the MCP request being handled was made, among all of them. What a
+ * request is told reaches its client with its answer: the requests made by
+ * then (`requestsMade`) were sent by a client that had not read it, however
+ * late they get to act on it — one waits for the wallet, a batch runs its
+ * other steps first. Outside a request, each call counts as one made now.
+ */
+export function requestOrder(): number {
+  return request.getStore()?.order ?? ++requests;
+}
+
+/**
+ * What `owner` keeps for the rest of the MCP request being handled (a batch's
+ * later steps see what its earlier ones kept): made by `create` on first use.
+ * Outside a request, nothing is kept from one call to the next.
+ */
+export function keptForRequest<T>(owner: object, create: () => T): T {
+  const kept = request.getStore()?.kept;
+  if (!kept) return create();
+  if (!kept.has(owner)) kept.set(owner, create());
+  return kept.get(owner) as T;
+}
+
+/** The order of the request made last. */
+export function requestsMade(): number {
+  return requests;
+}
+
+/** The order of the oldest request still being handled — of the next one if none is. */
+export function oldestRequestRunning(): number {
+  return running.values().next().value ?? requests + 1;
 }
 
 /** Whether the MCP request being handled has been cancelled by the client. */
 export function isRequestCancelled(): boolean {
-  return requestSignal.getStore()?.aborted ?? false;
+  return request.getStore()?.signal?.aborted ?? false;
 }
 
 /** Call `callback` if the MCP request being handled is cancelled — at once if it already is. */
 export function onRequestCancelled(callback: () => void): void {
-  const signal = requestSignal.getStore();
+  const signal = request.getStore()?.signal;
   if (signal?.aborted) callback();
   else signal?.addEventListener('abort', callback, { once: true });
 }
@@ -188,11 +251,11 @@ export class TronLinkWallet implements Wallet {
     // caller's cancellation, so one caller giving up cannot fail the others;
     // each caller still stops waiting when its own request is cancelled.
     if (!this.connecting) {
-      this.connecting = requestSignal.exit(() => this.connectOnce());
+      this.connecting = request.exit(() => this.connectOnce());
       const done = () => { this.connecting = null; };
       this.connecting.then(done, done);
     }
-    return untilCancelled(this.connecting, requestSignal.getStore());
+    return untilCancelled(this.connecting, request.getStore()?.signal);
   }
 
   private async connectOnce(): Promise<WalletConnection> {
@@ -253,7 +316,7 @@ export class TronLinkWallet implements Wallet {
 
     const signer = await this.ensureStarted();
     const timeout = AbortSignal.timeout(this.confirmTimeoutMs);
-    const callerSignal = requestSignal.getStore();
+    const callerSignal = request.getStore()?.signal;
     const signal = callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout;
     let signed: Record<string, unknown>;
     try {

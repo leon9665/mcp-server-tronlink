@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import * as fs from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const { version: SERVER_VERSION } = JSON.parse(
@@ -30,16 +31,17 @@ import {
   type ErrorCode,
 } from '@tronlink/tronlink-mcp-core';
 import { RedactingKnowledgeStore, recordedApart, withFinalOutcome, withToolInput } from './knowledge-store.js';
-import { TronLinkWallet, runWithRequestSignal, isRequestCancelled, DEFAULT_CONFIRM_TIMEOUT_MS } from './wallet.js';
+import { TronLinkWallet, runWithRequestSignal, isRequestCancelled, onRequestCancelled, DEFAULT_CONFIRM_TIMEOUT_MS } from './wallet.js';
 import { getWalletToolDefinitions } from './wallet-tools.js';
 import { PageTurns } from './page-turns.js';
 import { TronLinkSessionManager, withFreshRefs } from './session-manager.js';
 import type { ElementHandle, Frame, JSHandle, Page } from 'playwright';
 import { TronLinkStateSnapshotCapability } from './capabilities/state-snapshot.js';
 import { TronLinkMultiSigCapability } from './capabilities/multisig.js';
+import { assertTronAddress } from './capabilities/tron-crypto.js';
 import { OutcomeUnknownError, TronLinkOnChainCapability, withoutFailurePrefix } from './capabilities/on-chain.js';
 import { registerFlows } from './flows/index.js';
-import { AMOUNT_FIELD, RECIPIENT_FIELD } from './flows/transfer-trx.js';
+import { AMOUNT_FIELD, CALL_NAME, RECIPIENT_FIELD } from './flows/transfer-trx.js';
 
 /**
  * TronLink MCP Server
@@ -64,15 +66,20 @@ const TRON_NETWORKS = ['mainnet', 'nile', 'shasta'];
  *   3. Keyword in the other service URLs
  *   4. mainnet
  */
+/** The longest wait a tool takes (an hour): a timer holds no more than 2^31 − 1 ms, and ends at once beyond. */
+const MAX_TIMEOUT_MS = 3_600_000;
+
 function resolveTronNetwork(
   logger: (msg: string) => void,
   tronGridUrl: string | undefined,
   otherUrls: Array<string | undefined>,
 ): string {
   const fromKeyword = (url: string): string | undefined => {
-    const lower = url.toLowerCase();
-    if (lower.includes('nile')) return 'tron:nile';
-    if (lower.includes('shasta')) return 'tron:shasta';
+    // (its host and path, by whole names: not a key that happens to hold "nile", nor "juvenile")
+    const lower = url.toLowerCase().split(/[?#]/)[0];
+    const named = (network: string) => new RegExp(`(^|[/.\\-_])${network}([/.\\-_:]|$)`).test(lower);
+    if (named('nile')) return 'tron:nile';
+    if (named('shasta')) return 'tron:shasta';
     if (/(^|[/.])api\.trongrid\.io/.test(lower)) return 'tron:mainnet';
     return undefined;
   };
@@ -351,7 +358,12 @@ async function main() {
   if (mode !== 'e2e' && mode !== 'prod') {
     throw new Error(`Invalid TL_MODE: "${process.env.TL_MODE}". Must be e2e or prod.`);
   }
-  const headless = process.env.TL_HEADLESS === 'true';
+  // ("TRUE", or "1", taken for false would open a window where none was asked for)
+  const headlessSetting = process.env.TL_HEADLESS?.trim().toLowerCase() || 'false';
+  if (headlessSetting !== 'true' && headlessSetting !== 'false') {
+    throw new Error(`Invalid TL_HEADLESS: "${process.env.TL_HEADLESS}". Must be true or false.`);
+  }
+  const headless = headlessSetting === 'true';
   const slowMo = Number(process.env.TL_SLOW_MO?.trim() || '0');
   if (!Number.isInteger(slowMo) || slowMo < 0) {
     throw new Error(`Invalid TL_SLOW_MO: "${process.env.TL_SLOW_MO}". Must be a whole number of milliseconds.`);
@@ -372,9 +384,10 @@ async function main() {
   const wallet = new TronLinkWallet(tronNetwork, logger, undefined, resolveConfirmTimeoutMs());
 
   // Set up multisig capability if credentials provided
-  const msSecretId = process.env.TL_MULTISIG_SECRET_ID;
-  const msSecretKey = process.env.TL_MULTISIG_SECRET_KEY;
-  const msChannel = process.env.TL_MULTISIG_CHANNEL;
+  // (one left blank is one not set: the tools would be on, and every request refused by the service)
+  const msSecretId = process.env.TL_MULTISIG_SECRET_ID?.trim() || undefined;
+  const msSecretKey = process.env.TL_MULTISIG_SECRET_KEY?.trim() || undefined;
+  const msChannel = process.env.TL_MULTISIG_CHANNEL?.trim() || undefined;
 
   const multiSigCapability =
     msBaseURL && msSecretId && msSecretKey && msChannel
@@ -990,7 +1003,9 @@ async function main() {
       const onWalletPage = sessionManager.isWalletOwnPage(start.page);
       const shape = (value: string) => {
         // (spaces around the text: dropped by TronLink's own fields, part of the text anywhere else)
-        const trimmed = editableElement ? value.replace(/\s+/g, ' ').trim() : onWalletPage ? value.trim() : value;
+        // (a line break typed as \r\n is held as \n by a text area: the same text)
+        const lines = value.replace(/\r\n?/g, '\n');
+        const trimmed = editableElement ? lines.replace(/\s+/g, ' ').trim() : onWalletPage ? lines.trim() : lines;
         return /^0x[0-9a-f]{40}$/i.test(trimmed) ? trimmed.toLowerCase() : trimmed;
       };
       // The wallet's own transfer form (on the extension's page, not a site's
@@ -1147,10 +1162,35 @@ async function main() {
     if (!sessionManager.hasActiveSession()) return core(input);
     const page = sessionManager.getPage();
     const limit = (typeof input.timeout === 'number' && input.timeout > 0 ? input.timeout : DEFAULT_EVALUATE_TIMEOUT_MS) + UNRESPONSIVE_GRACE_MS;
+    // A script cannot be stopped from here: the page is told that its client
+    // gave up, for a script that waits before it clicks (the flows' own do) to
+    // see. Each is named, so that cancelling one does not stop another
+    if (String(input.script).includes(CALL_NAME)) {
+      const call = randomUUID();
+      input = { ...input, script: String(input.script).replaceAll(CALL_NAME, call) };
+      onRequestCancelled(() => {
+        void page.evaluate((call) => { const w = window as { __tlmcpCancelled?: string[] }; (w.__tlmcpCancelled ??= []).push(call); }, call).catch(() => {});
+      });
+    }
     const response = await within(core(input), limit);
     if (response) return response;
     unresponsivePage = page;
     return createErrorResponse(ErrorCodes.TL_EVALUATE_FAILED, `Evaluate failed: the script was still running after ${limit}ms. ${PAGE_UNRESPONSIVE}`, undefined, sessionManager.getSessionId());
+  });
+
+  // Core closes the connection already open before it looks at the address,
+  // and a connection the client gave up on would still open after its answer
+  wrap('multisig_connect_ws', async (input, core) => {
+    try {
+      assertTronAddress('address', input.address);
+    } catch (error) {
+      return createErrorResponse(ErrorCodes.TL_MULTISIG_WS_FAILED, `Failed to connect multisig WebSocket: ${(error as Error).message} The connection already open, if any, was left as it was.`, undefined, sessionManager.getSessionId());
+    }
+    let connecting = true;
+    onRequestCancelled(() => { if (connecting) multiSigCapability?.disconnectWebSocket(); });
+    const response = await core(input);
+    connecting = false;
+    return response;
   });
 
   // The session's record is what tl_knowledge_sessions lists; core never writes it
@@ -1234,9 +1274,12 @@ async function main() {
   const dispatch = (requestedName: string, input: Record<string, unknown>): Promise<ToolResponse> =>
     sessionManager.withCallPage(() => dispatchOnPage(requestedName, input));
   /** A call refused before its tool ran, written to the history — by the names of its fields alone (what they hold was not checked, and is not kept). */
-  const refusedUnrun = async (name: string, input: Record<string, unknown>, refusal: ToolResponse): Promise<ToolResponse> => {
+  const recordUnrun = (name: string, input: Record<string, unknown>, refusal: ToolResponse) => {
     const fields = Object.fromEntries(Object.keys(input ?? {}).map((field) => [field, '[not recorded]']));
-    await recordedApart(() => recordCall(name, fields, refusal, Date.now()));
+    return recordedApart(() => recordCall(name, fields, refusal, Date.now()));
+  };
+  const refusedUnrun = async (name: string, input: Record<string, unknown>, refusal: ToolResponse): Promise<ToolResponse> => {
+    await recordUnrun(name, input, refusal);
     return refusal;
   };
   const dispatchOnPage = async (requestedName: string, input: Record<string, unknown>): Promise<ToolResponse> => {
@@ -1263,11 +1306,20 @@ async function main() {
     if (UNSUPPORTED_TOOLS[baseName]) {
       return refusedUnrun(name, input, createErrorResponse(ErrorCodes.TL_CAPABILITY_NOT_AVAILABLE, UNSUPPORTED_TOOLS[baseName], undefined, getSessionManager().getSessionId()));
     }
+    // Core takes "no tab named" for the first one open — the wallet's own page, closed or switched to unasked
+    if ((baseName === 'close_tab' || baseName === 'switch_to_tab') && !input.role && !(typeof input.urlPattern === 'string' && input.urlPattern.trim())) {
+      return refusedUnrun(name, input, invalidInput(`Invalid input: ${requestedName} needs the tab it is for: a role, or a urlPattern that is not empty`));
+    }
+    // A time to wait is a whole number of milliseconds a timer can hold: any
+    // other (0, a fraction, 2^31 or more) ends at once, the action still under way
+    if (typeof input.timeout === 'number' && !(Number.isInteger(input.timeout) && input.timeout > 0 && input.timeout <= MAX_TIMEOUT_MS)) {
+      return refusedUnrun(name, input, invalidInput(`Invalid input: timeout must be a whole number of milliseconds between 1 and ${MAX_TIMEOUT_MS}`));
+    }
     // Bound batch inputs before validating them: every item is validated, run and recorded
     const batchField = BATCH_FIELDS[baseName];
     const batch = batchField ? input[batchField] : undefined;
     if (Array.isArray(batch) && batch.length > MAX_BATCH_SIZE) {
-      return invalidInput(`Invalid input: ${batchField} lists ${batch.length} items; at most ${MAX_BATCH_SIZE} are allowed per call`);
+      return refusedUnrun(name, input, invalidInput(`Invalid input: ${batchField} lists ${batch.length} items; at most ${MAX_BATCH_SIZE} are allowed per call`));
     }
 
     // Replacing core's CallTool handler also skips its input validation — run it here
@@ -1288,7 +1340,7 @@ async function main() {
       const fields = Object.fromEntries(Object.keys(input ?? {}).map((field) => [field, '[not recorded: invalid input]']));
       // (nor does its error, which quotes what a field was given)
       const recorded = invalidInput(`Invalid input (fields: ${Object.keys(fields).join(', ') || 'none'}): ${(issues as Array<{ path: Array<string | number>; code: string }>).map((issue) => `${issue.path.join('.') || 'input'}: ${issue.code}`).join('; ')}`);
-      if (baseName !== 'run_steps') await recordedApart(() => recordCall(name, fields, recorded, Date.now()));
+      await recordedApart(() => recordCall(name, fields, recorded, Date.now()));
       return refusal;
     }
 
@@ -1388,12 +1440,18 @@ async function main() {
       };
       response = await withToolInput(input, () => withFinalOutcome(
         knowledgeStore, answered,
-        (final) => (final.ok ? undefined : { ok: false, errorCode: final.error?.code, errorMessage: final.error?.message }),
+        // (a batch: which step failed, not what that step said — it may quote
+        // what it was given, and its own record has what may be kept of it)
+        (final) => (final.ok ? undefined : {
+          ok: false, errorCode: final.error?.code,
+          errorMessage: baseName === 'run_steps' && final.error?.code === ErrorCodes.TL_BATCH_STEP_FAILED ? final.error.message.split(': ')[0] : final.error?.message,
+        }),
       ));
     } catch (error) {
       // Core's own CallTool turned a thrown error into an error response; keep doing so
       const message = error instanceof Error ? error.message : String(error);
-      return createErrorResponse(ErrorCodes.TL_INTERNAL_ERROR, message, undefined, getSessionManager().getSessionId());
+      // (in the history too, by its fields' names: the call made no record of its own)
+      return refusedUnrun(name, input, createErrorResponse(ErrorCodes.TL_INTERNAL_ERROR, message, undefined, getSessionManager().getSessionId()));
     }
     return response;
   };
@@ -1479,8 +1537,8 @@ async function main() {
                 : await dispatch(name, stepInput ?? {});
         if (preparesTransaction(baseName, stepInput) && !response.ok) transactionStepFailed = true;
         // A step that was not run has no record of its own making: written here (the history then has where the batch stopped)
-        if (cancelled || pageGone || heldBack) {
-          await recordedApart(() => recordCall(name, stepInput ?? {}, response, Date.now()));
+        if (cancelled || pageGone || heldBack || name === `${prefix}run_steps`) {
+          await recordUnrun(name, stepInput ?? {}, response);
         }
         // (a step that failed to choose a page has chosen none)
         if (CHOOSES_PAGE.has(baseName) && response.ok) batchPage = sessionManager.currentActivePage();
